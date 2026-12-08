@@ -8,11 +8,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const report = what => error => console.error(`机器负载：${what}：${error?.message ?? error}`);
 let disposables = [];
 
-// `sampler` 只为测试里换掉真实采集。
-export async function activate(coda, { sampler = createSampler() } = {}) {
+// `sampler`、`retryDelays`、`timers` 只为测试里换掉真实采集与重试间隔；重试间隔依次递增，用完后一直取最后一个。
+export async function activate(coda, { sampler = createSampler(), retryDelays = [2000, 4000, 8000, 15000, 30000], timers = { setTimeout, clearTimeout } } = {}) {
   let machine = null, status = { state: 'idle', lastSampleAt: null }, stopped = false, publishing = null, queued = false;
+  // `machine` 是期望登记的本机；`unpublished` 表示最近一次 `replace` 失败、宿主还没收下当前期望的记录，此时同一台机器的事件也要再发，否则靠退避定时器再发。
+  let unpublished = false, failures = 0, retryTimer = null;
 
-  disposables.push({ dispose() { stopped = true; } });
+  disposables.push({ dispose() { stopped = true; timers.clearTimeout(retryTimer); retryTimer = null; } });
   const publish = () => {
     if (stopped) return Promise.resolve();
     if (publishing) { queued = true; return publishing; }
@@ -21,7 +23,17 @@ export async function activate(coda, { sampler = createSampler() } = {}) {
         queued = false;
         if (stopped) break;
         const items = machine ? [{ key: machine.id, spec: { objectId: `coda://machines/${machine.id}`, name: machine.name, sourceType: 'machine', intervalSeconds: 10 }, status }] : [];
-        try { await coda.replace(SOURCE, items); } catch (error) { report('登记观测来源失败')(error); }
+        try {
+          await coda.replace(SOURCE, items);
+          unpublished = false; failures = 0; timers.clearTimeout(retryTimer); retryTimer = null;
+        } catch (error) {
+          report('登记观测来源失败')(error);
+          unpublished = true;
+          if (!stopped && !retryTimer) {
+            retryTimer = timers.setTimeout(() => { retryTimer = null; publish(); }, retryDelays[Math.min(failures++, retryDelays.length - 1)]);
+            retryTimer.unref?.();
+          }
+        }
       } while (queued);
     })().finally(() => { publishing = null; });
     return publishing;
@@ -30,7 +42,7 @@ export async function activate(coda, { sampler = createSampler() } = {}) {
   const apply = entry => {
     if (!entry || typeof entry.id !== 'string' || !UUID.test(entry.id)) return;
     const next = { id: entry.id.toLowerCase(), name: (typeof entry.spec?.name === 'string' && entry.spec.name.trim() || hostname() || 'machine').slice(0, 128) };
-    if (machine?.id === next.id && machine.name === next.name) return;
+    if (!unpublished && machine?.id === next.id && machine.name === next.name) return;
     machine = next;
     publish();
   };

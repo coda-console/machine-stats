@@ -16,6 +16,9 @@ const MAX_SAMPLES = 500;
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const text = (value, max) => String(value).slice(0, max);
 const percent = (part, whole) => finite(part) && finite(whole) && whole > 0 ? Math.min(100, Math.max(0, 100 * part / whole)) : null;
+// A reset token names a counter's run: more than the field holds is a deterministic short hash.
+const token = (...parts) => { const joined = parts.join(':'); return joined.length <= 128 ? joined : `${parts[0]}:${createHash('sha256').update(joined).digest('hex').slice(0, 32)}`; };
+const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const message = error => text(error?.message || error || 'unreadable', 500);
 
 // What identifies this boot of the machine, read once: it stays the same across samples, and changes when the counters restart.
@@ -44,15 +47,19 @@ export function parseProcNetDev(content) {
   }));
 }
 // `netstat -ibn`: the `<Link#n>` row of each interface ends in Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll, with or without an address before them.
+// The link number (and the hardware address, when there is one) is the interface's instance: a re-created interface of the same name has another.
 export function parseNetstat(content) {
   return interfaces(content.split('\n').flatMap(line => {
     const fields = line.trim().split(/\s+/), counters = fields.slice(-7).map(Number);
     return fields.length >= 10 && fields[2].startsWith('<Link#') && [counters[2], counters[5]].every(Number.isFinite)
-      ? [{ id: fields[0].replace(/\*$/, ''), read: counters[2], write: counters[5] }] : [];
+      ? [{ id: fields[0].replace(/\*$/, ''), read: counters[2], write: counters[5], instance: [fields[2].slice(1, -1), fields.length >= 11 ? fields[3] : ''].filter(Boolean).join('/') }] : [];
   }));
 }
 async function readNetworkCounters() {
-  if (platform() === 'linux') return parseProcNetDev(await readFile('/proc/net/dev', 'utf8'));
+  if (platform() === 'linux') {
+    const rows = parseProcNetDev(await readFile('/proc/net/dev', 'utf8'));
+    return Promise.all(rows.map(async row => ({ ...row, instance: await readFile(`/sys/class/net/${row.id}/ifindex`, 'utf8').then(text => text.trim() || undefined, () => undefined) })));
+  }
   if (platform() === 'darwin') return parseNetstat((await exec('/usr/sbin/netstat', ['-ibn'], { timeout: 2500, maxBuffer: 8 * 1024 * 1024 })).stdout);
   throw new Error('这个系统读不到网卡的累计字节');
 }
@@ -63,15 +70,37 @@ async function readDefaultInterface() {
 }
 
 const probes = {
-  cpu: collect.cpu, memory: collect.memory, volumes: collect.volumes, diskCounters: collect.diskCounters, networkCounters: readNetworkCounters,
+  cpu: collect.cpu, memory: collect.memory, volumes: collect.volumes, diskCounters: () => collect.diskCounters({ generations: true }), networkCounters: readNetworkCounters,
   gpu: collect.gpu, temperature: async () => (await si.cpuTemperature()).main,
-  defaultInterface: readDefaultInterface, bootToken: readBootToken,
+  defaultInterface: readDefaultInterface, bootToken: readBootToken, diskInstance: collect.blockInstance,
 };
 
 // A sampler of its own state: `sample()` answers `{ samples }`; calls made while one runs share it.
 export function createSampler(overrides = {}) {
-  const deps = { ...probes, now: Date.now, delay: sleep, baseline: 200, ...overrides };
+  const deps = { ...probes, now: Date.now, delay: sleep, baseline: 200, probeTimeoutMs: 5000, ...overrides };
   let previous = null, running = null, bootToken = null;
+  const pending = new Map();
+
+  // A probe is given `probeTimeoutMs`: the one that has not answered by then is a failed reading of its own, and the others are not
+  // held by it. It is not called again while its earlier call has not come back, and once it has timed out the later samples fail it
+  // at once, without attaching anything more to that call: what is waiting on a hung probe does not grow with the samples.
+  function within(name, fn) {
+    let call = pending.get(name);
+    if (call?.timedOut) return Promise.reject(new Error(`${name} 读取超时`));
+    if (!call) {
+      let promise;
+      try { promise = Promise.resolve(fn()); } catch (error) { promise = Promise.reject(error); }
+      const clear = () => pending.delete(name);
+      call = { promise, timedOut: false };
+      pending.set(name, call);
+      promise.then(clear, clear);
+    }
+    const { promise } = call;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { call.timedOut = true; reject(new Error(`${name} 读取超时`)); }, deps.probeTimeoutMs);
+      promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+    });
+  }
 
   // The usage of the CPU since the ticks last read; the first time (or when no time has passed) over a short window.
   async function cpuUsage() {
@@ -96,17 +125,18 @@ export function createSampler(overrides = {}) {
       if (extra.resetToken) sample.resetToken = text(extra.resetToken, 128);
       samples.push(sample);
     };
-    const settle = async fn => { try { return { value: await fn() }; } catch (error) { return { error: message(error) }; } };
+    const settle = async (name, fn) => { try { return { value: await within(name, fn) }; } catch (error) { return { error: message(error) }; } };
     const [cpu, memory, volumes, disks, network, defaultInterface, gpus, temperature] = await Promise.all([
-      settle(cpuUsage), settle(deps.memory), settle(deps.volumes), settle(deps.diskCounters), settle(deps.networkCounters),
-      settle(deps.defaultInterface), settle(deps.gpu), settle(deps.temperature)]);
+      settle('cpu', cpuUsage), settle('memory', deps.memory), settle('volumes', () => deps.volumes(deps.probeTimeoutMs)), settle('diskCounters', deps.diskCounters), settle('networkCounters', deps.networkCounters),
+      settle('defaultInterface', deps.defaultInterface), settle('gpu', () => deps.gpu(deps.probeTimeoutMs)), settle('temperature', deps.temperature)]);
 
     add('cpu.usage', 'CPU 使用率', '%', 'gauge', 'cpu', cpu.value, { error: cpu.error, overview: true });
     const mem = memory.value, used = mem && finite(mem.total) && finite(mem.available) ? mem.total - mem.available : null;
     add('memory.usage', '内存使用率', '%', 'gauge', 'memory', percent(used, mem?.total), { error: memory.error, overview: true });
     add('memory.used', '内存已用', 'B', 'gauge', 'memory', used, { error: memory.error });
     add('memory.available', '内存可用', 'B', 'gauge', 'memory', mem?.available, { error: memory.error });
-    if (finite(mem?.swap) || memory.error) add('swap.used', '交换空间已用', 'B', 'gauge', 'memory', mem?.swap, { error: memory.error });
+    // A machine with no swap space has no reading of it: not a swap used at zero.
+    if (mem?.swapTotal > 0 || memory.error) add('swap.used', '交换空间已用', 'B', 'gauge', 'memory', mem?.swap, { error: memory.error });
 
     for (const v of volumes.value ?? []) {
       add(`disk.${v.id}.usage`, `${v.name} 使用率`, '%', 'gauge', 'disk', percent(v.total - v.available, v.total));
@@ -122,7 +152,12 @@ export function createSampler(overrides = {}) {
         if (disks.value[drive]) devices.set(drive, disks.value[drive]);
       }
     }
-    const names = [...devices.keys()].sort().join(','), signature = names.length > 64 ? createHash('sha256').update(names).digest('hex').slice(0, 32) : names;
+    const instances = await Promise.all([...devices].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(async ([drive, counter]) => {
+      // The device's own identity, and the generation of its sysfs node that the counters were read with.
+      const instance = [counter?.instance ?? await settle(`diskInstance:${drive}`, () => deps.diskInstance(drive)).then(({ value }) => value), counter?.generation].filter(Boolean).join('/');
+      return instance ? `${drive}=${instance}` : drive;
+    }));
+    const names = instances.join(','), signature = names.length > 64 ? createHash('sha256').update(names).digest('hex').slice(0, 32) : names;
     const total = key => {
       let sum = 0;
       for (const [drive, counter] of devices) if (finite(counter?.[key])) sum += counter[key]; else return { error: `磁盘 ${drive} 的累计字节不可读` };
@@ -135,13 +170,21 @@ export function createSampler(overrides = {}) {
 
     const iface = defaultInterface.value, nic = network.value?.find(n => n.id === iface);
     const netError = network.error ?? defaultInterface.error ?? (nic ? undefined : `找不到默认网卡 ${iface}`);
-    add('network.rx', '网络下载', 'B', 'counter', 'network', nic?.read, { error: netError, resetToken: `${boot}:${iface ?? ''}` });
-    add('network.tx', '网络上传', 'B', 'counter', 'network', nic?.write, { error: netError, resetToken: `${boot}:${iface ?? ''}` });
+    const netToken = token(boot, iface ?? '', ...nic?.instance ? [nic.instance] : []);
+    add('network.rx', '网络下载', 'B', 'counter', 'network', nic?.read, { error: netError, resetToken: netToken });
+    add('network.tx', '网络上传', 'B', 'counter', 'network', nic?.write, { error: netError, resetToken: netToken });
 
+    // A GPU's series is named by its hardware identity, never by its place in the list: one going away leaves the others' as they were.
+    // Only the cards with nothing but a model to tell them apart (the same one more than once) are numbered, in their order.
+    const keys = (gpus.value ?? []).map(g => { const key = slug(g.id ?? g.model ?? g.name); return key.length > 64 ? createHash('sha256').update(key).digest('hex').slice(0, 24) : key || 'gpu'; });
+    const seen = new Map();
     (gpus.value ?? []).forEach((g, i) => {
-      add(`gpu.${i}.usage`, `${g.name} 使用率`, '%', 'gauge', 'gpu', g.usage);
-      add(`gpu.${i}.memory.used`, `${g.name} 显存已用`, 'B', 'gauge', 'gpu', g.memory);
-      add(`gpu.${i}.temperature`, `${g.name} 温度`, '°C', 'gauge', 'temperature', g.temperature);
+      const n = (seen.get(keys[i]) ?? 0) + 1;
+      seen.set(keys[i], n);
+      const key = keys.filter(other => other === keys[i]).length > 1 ? `${keys[i]}-${n}` : keys[i];
+      add(`gpu.${key}.usage`, `${g.name} 使用率`, '%', 'gauge', 'gpu', g.usage);
+      add(`gpu.${key}.memory.used`, `${g.name} 显存已用`, 'B', 'gauge', 'gpu', g.memory);
+      add(`gpu.${key}.temperature`, `${g.name} 温度`, '°C', 'gauge', 'temperature', g.temperature);
     });
     add('cpu.temperature', 'CPU 温度', '°C', 'gauge', 'temperature', temperature.value, { error: temperature.error });
     const sent = samples.slice(0, MAX_SAMPLES);

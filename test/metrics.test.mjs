@@ -77,6 +77,8 @@ test('macOS memory follows used memory and swap units, not just free pages', () 
   const memory = memoryFromMac(vm, GB, 'total = 2048.00M used = 512.00M free = 1536.00M');
   assert.equal(memory.available, GB - 1150 * 16384);
   assert.equal(memory.swap, 512 * 1024 ** 2);
+  assert.equal(memory.swapTotal, 2048 * 1024 ** 2);
+  assert.equal(memoryFromMac(vm, GB, 'total = 0.00M used = 0.00M free = 0.00M').swapTotal, 0);
   assert.equal(memoryFromMac('', GB, '').available, null);
 });
 
@@ -94,6 +96,8 @@ test('APFS child volumes use the counters of their containing physical disk', ()
     { 'BSD Name': 'disk0', Whole: true, IORegistryEntryChildren: [{ 'BSD Name': 'disk3s1', IORegistryEntryName: 'Data' }] },
   ] }]);
   assert.deepEqual(media.disk3s1, { read: 123, write: 456, name: 'Data', physical: 'disk0' });
+  const identified = storageTree([{ 'BSD Name': 'disk0', Whole: true, UUID: 'U-1', IORegistryEntryID: 99 }]);
+  assert.equal(identified.disk0.instance, 'U-1/99');
 });
 
 test('battery discharge power preserves signed current and does not mistake absent sensors for zero', () => {

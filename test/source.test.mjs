@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { hostname, platform, tmpdir } from 'node:os';
 import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { kernelName } from '../scripts/collect.mjs';
+import { diskCounters, kernelName, limited, parseDf, linuxDiskCounters, linuxGpus, linuxGpuProbe, pciAddress } from '../scripts/collect.mjs';
 import { createSampler, parseNetstat, parseProcNetDev } from '../scripts/observe.mjs';
 import { activate, deactivate } from '../main.mjs';
 
@@ -40,7 +40,7 @@ function probes(over = {}) {
   let ticks = { idle: 0, total: 0 };
   return {
     cpu: () => { const now = ticks; ticks = { idle: now.idle + 25, total: now.total + 100 }; return now; },
-    memory: async () => ({ total: 32 * GB, available: 8 * GB, swap: GB }),
+    memory: async () => ({ total: 32 * GB, available: 8 * GB, swap: GB, swapTotal: 4 * GB }),
     volumes: async () => [{ id: 'abc', device: 'disk3s5', name: 'Data', total: 1e12, available: 4e11, stores: ['disk0s2'] }],
     // An APFS volume (disk3s5) is a synthesized disk over the container's physical store (disk0s2 of disk0): its own counters are empty.
     diskCounters: async () => ({ disk3s5: { read: null, write: null, physical: 'disk3' }, disk3: { read: 9, write: 9, physical: 'disk3' },
@@ -49,6 +49,7 @@ function probes(over = {}) {
     defaultInterface: async () => 'en0',
     gpu: async () => [{ name: 'GPU 1', usage: 12, memory: 3e6, temperature: null }],
     temperature: async () => null,
+    diskInstance: async () => undefined,
     bootToken: async () => '1700000000',
     delay: async () => {}, now: () => 1_700_000_000_123,
     ...over,
@@ -62,7 +63,7 @@ test('sample answers the series of the contract: only its fields, and what the m
   const ids = result.samples.map(s => s.seriesId);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(ids, ['cpu.usage', 'memory.usage', 'memory.used', 'memory.available', 'swap.used', 'disk.abc.usage', 'disk.abc.available',
-    'disk.io.read', 'disk.io.write', 'network.rx', 'network.tx', 'gpu.0.usage', 'gpu.0.memory.used', 'gpu.0.temperature', 'cpu.temperature']);
+    'disk.io.read', 'disk.io.write', 'network.rx', 'network.tx', 'gpu.gpu-1.usage', 'gpu.gpu-1.memory.used', 'gpu.gpu-1.temperature', 'cpu.temperature']);
   const get = id => byId(result, id);
   assert.deepEqual(get('cpu.usage'), { seriesId: 'cpu.usage', name: 'CPU 使用率', unit: '%', kind: 'gauge', observedAt: 1_700_000_000_123, value: 75, quality: 'ok', group: 'cpu', overview: true });
   assert.equal(get('memory.usage').value, 75);
@@ -188,7 +189,7 @@ test('the interface counters are parsed from /proc/net/dev and netstat -ibn, and
 en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff 51770412     0 270302442327 36200000     0 97792986535     0
 en0        1500  192.168.1     192.168.1.2     51770412     - 270302442327 36200000     - 97792986535     -
 utun0*     1380  <Link#16>                             0     0          0        0     0          0     0
-`), [{ id: 'en0', read: 270302442327, write: 97792986535 }, { id: 'utun0', read: 0, write: 0 }]);
+`), [{ id: 'en0', read: 270302442327, write: 97792986535, instance: 'Link#14/aa:bb:cc:dd:ee:ff' }, { id: 'utun0', read: 0, write: 0, instance: 'Link#16' }]);
   assert.throws(() => parseNetstat('netstat: not found\n'));
   assert.throws(() => parseProcNetDev(''));
 });
@@ -196,12 +197,12 @@ utun0*     1380  <Link#16>                             0     0          0       
 test('what the sensors do not give is unsupported with no value, not zero; what fails to read is an error with its message', async () => {
   const result = await createSampler(probes({ memory: async () => { throw new Error('读不到内存') }, gpu: async () => [{ name: 'GPU', usage: undefined, memory: NaN, temperature: null }] })).sample();
   assert.equal(resultProblem(result), null);
-  for (const id of ['gpu.0.usage', 'gpu.0.memory.used', 'gpu.0.temperature', 'cpu.temperature']) {
+  for (const id of ['gpu.gpu.usage', 'gpu.gpu.memory.used', 'gpu.gpu.temperature', 'cpu.temperature']) {
     assert.deepEqual([byId(result, id).value, byId(result, id).quality, 'error' in byId(result, id)], [null, 'unsupported', false], id);
   }
   for (const id of ['memory.usage', 'memory.used', 'memory.available', 'swap.used']) assert.deepEqual([byId(result, id).value, byId(result, id).quality, byId(result, id).error], [null, 'error', '读不到内存'], id);
   assert.equal(byId(result, 'cpu.usage').quality, 'ok');
-  const none = await createSampler(probes({ memory: async () => ({ total: GB, available: GB, swap: null }), gpu: async () => [], temperature: async () => 55 })).sample();
+  const none = await createSampler(probes({ memory: async () => ({ total: GB, available: GB, swap: null, swapTotal: 0 }), gpu: async () => [], temperature: async () => 55 })).sample();
   assert.equal(byId(none, 'swap.used'), undefined);
   assert.equal(byId(none, 'cpu.temperature').value, 55);
 });
@@ -219,7 +220,7 @@ test('every probe failing is a failed sample, not a sample of errors; one failin
   await assert.rejects(createSampler(dead).sample(), /没有有效读数：探测失败/);
   const one = await createSampler(probes({ gpu: failing })).sample();
   assert.equal(byId(one, 'cpu.usage').quality, 'ok');
-  assert.equal(byId(one, 'gpu.0.usage'), undefined);
+  assert.equal(byId(one, 'gpu.gpu-1.usage'), undefined);
 });
 
 test('concurrent samples share one read', async () => {
@@ -440,4 +441,258 @@ test('a watch that is given after deactivate is disposed at once', async () => {
   give(watch);
   await activating;
   assert.equal(watch.disposed, 1);
+});
+
+// --- Astra 评审的 5 项必须修缺陷 ---
+
+// A clock to be moved by hand: what `activate` schedules waits in `pending` until `fire` runs it.
+function fakeClock() {
+  const pending = [], delays = [];
+  return { pending, delays,
+    setTimeout(fn, ms) { const timer = { fn, ms, unref() {} }; pending.push(timer); delays.push(ms); return timer; },
+    clearTimeout(timer) { const index = pending.indexOf(timer); if (index >= 0) pending.splice(index, 1); },
+    async fire() { const timer = pending.shift(); timer.fn(); await settle(); } };
+}
+const quiet = async fn => { const original = console.error; console.error = () => {}; try { await fn(); } finally { console.error = original; deactivate(); } };
+
+test('a first publish that fails is sent again by the next event of the same machine, until the host takes it', () => quiet(async () => {
+  const h = host({ machines: [machine()] }), clock = fakeClock(), replace = h.coda.replace;
+  let failing = true, calls = 0;
+  h.coda.replace = async (kind, items) => { calls++; if (failing) throw new Error('replace failed'); return replace(kind, items); };
+  await activate(h.coda, { sampler: fakeSampler(), retryDelays: [5, 10], timers: clock });
+  await settle();
+  assert.deepEqual([calls, h.writes.length, clock.pending.length], [1, 0, 1]);
+  failing = false;
+  h.watchers[0]({ type: 'MODIFIED', id: ID, entry: machine() });   // the same ID and name as the one that never reached the host
+  await settle();
+  assert.deepEqual(h.writes, [['metrics/source@1', [sourceOf()]]]);
+  assert.equal(clock.pending.length, 0, 'taken: the timer is cleared');
+  h.watchers[0]({ type: 'MODIFIED', id: ID, entry: machine() });   // once taken, the same machine is not sent again
+  await settle();
+  assert.deepEqual([calls, h.writes.length], [2, 1]);
+}));
+
+test('with no event, the back-off timer sends it again with growing delays, until the host takes it', () => quiet(async () => {
+  const h = host({ machines: [machine()] }), clock = fakeClock(), replace = h.coda.replace;
+  let calls = 0;
+  h.coda.replace = async (kind, items) => { if (++calls < 4) throw new Error('replace failed'); return replace(kind, items); };
+  await activate(h.coda, { sampler: fakeSampler(), retryDelays: [5, 10], timers: clock });
+  await settle();
+  assert.deepEqual([calls, clock.pending.length], [1, 1]);
+  await clock.fire();
+  assert.deepEqual([calls, clock.pending.length], [2, 1]);
+  await clock.fire();
+  assert.deepEqual([calls, clock.pending.length], [3, 1]);
+  await clock.fire();
+  assert.deepEqual([calls, clock.pending.length, h.writes], [4, 0, [['metrics/source@1', [sourceOf()]]]]);
+  assert.deepEqual(clock.delays, [5, 10, 10], 'the last delay is kept');
+}));
+
+test('deactivate clears the retry timer: nothing is left to run, nothing is sent after it', () => quiet(async () => {
+  const h = host({ machines: [machine()] }), clock = fakeClock();
+  let calls = 0;
+  h.coda.replace = async () => { calls++; throw new Error('replace failed'); };
+  await activate(h.coda, { sampler: fakeSampler(), retryDelays: [20], timers: clock });
+  await settle();
+  assert.deepEqual([calls, clock.pending.length], [1, 1]);
+  deactivate();
+  assert.equal(clock.pending.length, 0);
+  assert.equal(calls, 1);
+}));
+
+test('a probe that never answers fails alone within probeTimeoutMs; the others read, and the next sample is not held by it nor stacks another call', async () => {
+  let volumeCalls = 0;
+  const sampler = createSampler(probes({ probeTimeoutMs: 30, volumes: () => { volumeCalls++; return new Promise(() => {}); } }));
+  const started = Date.now();
+  const first = await sampler.sample();
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(byId(first, 'cpu.usage').quality, 'ok');
+  assert.equal(byId(first, 'memory.usage').quality, 'ok');
+  assert.equal(byId(first, 'network.rx').quality, 'ok');
+  for (const id of ['disk.io.read', 'disk.io.write']) assert.deepEqual([byId(first, id).quality, byId(first, id).error], ['error', 'volumes 读取超时']);
+  const again = Date.now();
+  const second = await sampler.sample();
+  assert.ok(Date.now() - again < 1000);
+  assert.equal(byId(second, 'cpu.usage').quality, 'ok');
+  assert.equal(volumeCalls, 1, 'the hung call is not called again while it has not come back');
+});
+
+test('an interface or a disk of the same name that was created again has another reset token, though its counter is larger', async () => {
+  let nic = { id: 'eth0', read: 100, write: 100, instance: '2' }, disk = { read: 100, write: 100, instance: 'serial-a' };
+  const sampler = createSampler(probes({ defaultInterface: async () => 'eth0', networkCounters: async () => [nic],
+    volumes: async () => [{ id: 'v', device: 'sda1', name: 'V', total: 10, available: 5 }], diskCounters: async () => ({ sda1: disk }) }));
+  const before = await sampler.sample();
+  assert.equal(byId(before, 'network.rx').resetToken, '1700000000:eth0:2');
+  nic = { id: 'eth0', read: 200, write: 200, instance: '7' };
+  disk = { read: 200, write: 200, instance: 'serial-b' };
+  const after = await sampler.sample();
+  for (const id of ['network.rx', 'network.tx', 'disk.io.read', 'disk.io.write']) assert.notEqual(byId(before, id).resetToken, byId(after, id).resetToken, id);
+  assert.equal(resultProblem(after), null);
+  const same = await sampler.sample();
+  for (const id of ['network.rx', 'disk.io.write']) assert.equal(byId(after, id).resetToken, byId(same, id).resetToken, id);
+  // The Linux disks have their instance read apart from the counters.
+  let serial = 'a';
+  const linux = createSampler(probes({ volumes: async () => [{ id: 'v', device: 'sda1', name: 'V', total: 10, available: 5 }], diskCounters: async () => ({ sda1: { read: 1, write: 1 } }),
+    diskInstance: async name => `${name}:${serial}` }));
+  const one = byId(await linux.sample(), 'disk.io.read').resetToken;
+  serial = 'b';
+  assert.notEqual(one, byId(await linux.sample(), 'disk.io.read').resetToken);
+  const long = createSampler(probes({ defaultInterface: async () => 'x'.repeat(200), networkCounters: async () => [{ id: 'x'.repeat(200), read: 1, write: 1, instance: '1' }] }));
+  assert.match(byId(await long.sample(), 'network.rx').resetToken, /^1700000000:[0-9a-f]{32}$/);
+});
+
+test('a GPU keeps the series of its hardware when another one goes away; with no hardware ID only the same model twice is numbered', async () => {
+  let gpus = [{ id: '00000000:01:00.0', name: 'RTX', usage: 1, memory: 2, temperature: 3 }, { id: 'GPU-ABCD/1234', name: 'RTX', usage: 4, memory: 5, temperature: 6 }];
+  const sampler = createSampler(probes({ gpu: async () => gpus }));
+  const ids = result => result.samples.filter(s => s.seriesId.startsWith('gpu.')).map(s => s.seriesId);
+  const both = ids(await sampler.sample());
+  gpus = [gpus[1]];
+  const only = await sampler.sample();
+  assert.deepEqual(ids(only), ['gpu.gpu-abcd-1234.usage', 'gpu.gpu-abcd-1234.memory.used', 'gpu.gpu-abcd-1234.temperature']);
+  assert.deepEqual(both.slice(3), ids(only));
+  assert.equal(byId(only, 'gpu.gpu-abcd-1234.usage').value, 4);
+  assert.equal(resultProblem(only), null);
+  gpus = [{ name: 'Radeon', usage: 1 }, { name: 'Radeon', usage: 2 }, { name: 'Other', usage: 3 }];
+  assert.deepEqual(ids(await sampler.sample()).filter(id => id.endsWith('.usage')), ['gpu.radeon-1.usage', 'gpu.radeon-2.usage', 'gpu.other.usage']);
+  gpus = [{ id: 'y'.repeat(300), name: 'Long', usage: 1 }];
+  assert.equal(resultProblem(await sampler.sample()), null);
+});
+
+test('swap used is only given where there is swap space: none configured is no series, an unused one is a real zero', async () => {
+  const none = await createSampler(probes({ memory: async () => ({ total: GB, available: GB, swap: 0, swapTotal: 0 }) })).sample();
+  assert.equal(byId(none, 'swap.used'), undefined);
+  const unused = await createSampler(probes({ memory: async () => ({ total: GB, available: GB, swap: 0, swapTotal: GB }) })).sample();
+  assert.deepEqual([byId(unused, 'swap.used').value, byId(unused, 'swap.used').quality], [0, 'ok']);
+});
+
+test('the commands of the observation path are killed at their time, not waited for; df of the local file systems is read as the system prints it', { timeout: 5000 }, async () => {
+  await assert.rejects(limited('/bin/sleep', ['5'], 50), { killed: true, signal: 'SIGKILL' });
+  assert.deepEqual(parseDf(`Filesystem     1024-blocks      Used Available Capacity  Mounted on
+/dev/disk3s1s1   971350180  11000000 400000000     3%    /
+/dev/disk3s5     971350180 500000000 400000000    56%    /System/Volumes/Data
+`, false), [{ fs: '/dev/disk3s1s1', type: undefined, size: 971350180 * 1024, available: 400000000 * 1024, mount: '/' },
+    { fs: '/dev/disk3s5', type: undefined, size: 971350180 * 1024, available: 400000000 * 1024, mount: '/System/Volumes/Data' }]);
+  assert.deepEqual(parseDf(`Filesystem     Type 1K-blocks    Used Available Use% Mounted on
+/dev/nvme0n1p2 ext4  100000  40000  60000  40% /
+/dev/sdb1      ext4  200  100  100  50% /media/My SSD
+`, true), [{ fs: '/dev/nvme0n1p2', type: 'ext4', size: 100000 * 1024, available: 60000 * 1024, mount: '/' },
+    { fs: '/dev/sdb1', type: 'ext4', size: 200 * 1024, available: 100 * 1024, mount: '/media/My SSD' }]);
+});
+
+test('a probe that hangs is waited on once: later samples fail it at once, and attach nothing more to the call', async () => {
+  const hung = new Promise(() => {});
+  let attached = 0, calls = 0;
+  const then = hung.then.bind(hung);
+  hung.then = (...args) => { attached++; return then(...args); };
+  const sampler = createSampler(probes({ probeTimeoutMs: 20, volumes: () => { calls++; return hung; } }));
+  const first = await sampler.sample();
+  const afterFirst = attached;
+  assert.ok(afterFirst > 0);
+  for (let i = 0; i < 3; i++) {
+    const next = await sampler.sample();
+    assert.equal(byId(next, 'disk.io.read').error, 'volumes 读取超时');
+    assert.equal(byId(next, 'cpu.usage').quality, 'ok');
+  }
+  assert.equal(attached, afterFirst);
+  assert.equal(calls, 1);
+  assert.equal(byId(first, 'disk.io.read').error, 'volumes 读取超时');
+});
+
+test('a hung probe that comes back is called afresh by the next sample', async () => {
+  let release, calls = 0;
+  const sampler = createSampler(probes({ probeTimeoutMs: 20, volumes: () => { calls++; return calls === 1 ? new Promise(resolve => { release = resolve; }) : probes().volumes(); } }));
+  assert.equal(byId(await sampler.sample(), 'disk.io.read').quality, 'error');
+  release([]);
+  await settle();
+  assert.equal(byId(await sampler.sample(), 'disk.io.read').quality, 'ok');
+  assert.equal(calls, 2);
+});
+
+test('Linux block counters are those of the devices whose sysfs generation is the same before and after /proc/diskstats is read', async () => {
+  const diskstats = () => Promise.resolve(`   8       0 sda 1 0 10 0 2 0 20 0 0 0 0
+   8       1 sda1 1 0 100 0 2 0 200 0 0 0 0
+ 259       0 nvme0n1 1 0 5 0 2 0 6 0 0 0 0`);
+  let reads = 0;   // three reads of generations before /proc/diskstats and three after: sda1 comes back as another node on the second round
+  const counted = async round => linuxDiskCounters({ names: async () => ['sda', 'sda1', 'nvme0n1'], diskstats,
+    generation: async name => { reads++; return round === 'same' || name !== 'sda1' || reads <= 3 ? `${name}-1` : 'new'; } });
+  assert.deepEqual(await counted('same'), { sda: { read: 5120, write: 10240, generation: 'sda-1' }, sda1: { read: 51200, write: 102400, generation: 'sda1-1' },
+    nvme0n1: { read: 2560, write: 3072, generation: 'nvme0n1-1' } });
+  reads = 0;
+  const changed = await counted('changed');
+  assert.deepEqual(Object.keys(changed), ['sda', 'nvme0n1']);
+  // Only a generation read both before and after counts: none to read, or a disk that appeared after the devices were listed, is left out.
+  assert.deepEqual(await linuxDiskCounters({ names: async () => ['sda'], diskstats, generation: async () => { throw new Error('gone'); } }), {});
+  assert.deepEqual(await linuxDiskCounters({ names: async () => ['sda'], diskstats, generation: async name => name === 'sda' ? 'sda-1' : '' }), { sda: { read: 5120, write: 10240, generation: 'sda-1' } });
+  assert.deepEqual(Object.keys(await linuxDiskCounters({ names: async () => ['sda', 'nvme0n1'], diskstats, generation: async name => `${name}-1` })), ['sda', 'nvme0n1'],
+    'sda1 is in /proc/diskstats but was not listed: no generation before');
+});
+
+test('the same disk plugged in again under its name and serial has another reset token: its sysfs generation is part of it', async () => {
+  let generation = '70@1000.5';
+  const sampler = createSampler(probes({ volumes: async () => [{ id: 'v', device: 'sdb1', name: 'V', total: 10, available: 5 }],
+    diskCounters: async () => ({ sdb1: { read: 100, write: 100, generation } }), diskInstance: async () => '8:17/SERIAL' }));
+  const before = await sampler.sample(), same = await sampler.sample();
+  generation = '88@2000.5';
+  const after = await sampler.sample();
+  assert.equal(byId(before, 'disk.io.read').resetToken, byId(same, 'disk.io.read').resetToken);
+  assert.equal(byId(before, 'disk.io.read').value, 100);
+  assert.notEqual(byId(before, 'disk.io.read').resetToken, byId(after, 'disk.io.read').resetToken);
+  assert.equal(resultProblem(after), null);
+});
+
+test('PCI addresses of lspci and nvidia-smi are one form', () => {
+  assert.equal(pciAddress('01:00.0'), '0000:01:00.0');
+  assert.equal(pciAddress('00000000:01:00.0'), '0000:01:00.0');
+  assert.equal(pciAddress('0000:0A:00.1'), '0000:0a:00.1');
+  assert.equal(pciAddress('1:0.0'), '0000:01:00.0');
+  assert.equal(pciAddress('nonsense'), undefined);
+  assert.equal(pciAddress(undefined), undefined);
+});
+
+test('a GPU keeps its three series when the nvidia-smi telemetry fails for a moment and comes back', async () => {
+  const lspci = `0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)
+0000:02:00.0 3D controller [0302]: NVIDIA Corporation GA102 [10de:2204] (rev a1)
+0000:00:1f.3 Audio device [0403]: Intel Corporation Audio [8086:7a50]
+`;
+  const smi = 'GPU-aaaa, 00000000:01:00.0, NVIDIA GeForce RTX 3090, 1024, 37, 61\nGPU-bbbb, 00000000:02:00.0, NVIDIA RTX A, N/A, 5, 50\n';
+  assert.deepEqual(linuxGpus(lspci, smi).map(g => [g.id, g.name, g.usage, g.memory, g.temperature]),
+    [['0000:01:00.0', 'NVIDIA GeForce RTX 3090', 37, 1024 * 1024 ** 2, 61], ['0000:02:00.0', 'NVIDIA RTX A', 5, null, 50]]);
+  assert.deepEqual(linuxGpus(lspci, '').map(g => [g.id, g.usage]), [['0000:01:00.0', null], ['0000:02:00.0', null]]);
+  assert.deepEqual(linuxGpus('', smi).map(g => g.id), ['0000:01:00.0', '0000:02:00.0']);
+  let frame = 0;
+  const frames = [smi, '', smi];
+  const sampler = createSampler(probes({ gpu: async () => linuxGpus(lspci, frames[frame++]).slice(0, 1) }));
+  const ids = result => result.samples.filter(s => s.seriesId.startsWith('gpu.')).map(s => s.seriesId);
+  const [up, down, back] = [ids(await sampler.sample()), ids(await sampler.sample()), ids(await sampler.sample())];
+  assert.deepEqual(up, ['gpu.0000-01-00-0.usage', 'gpu.0000-01-00-0.memory.used', 'gpu.0000-01-00-0.temperature']);
+  assert.deepEqual(down, up);
+  assert.deepEqual(back, up);
+});
+
+test('a GPU command that times out fails alone and inside the time of the probe: the cards of lspci stay, with their series, before, during and after', async () => {
+  const lspci = '0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [10de:2204] (rev a1)\n';
+  const smi = 'GPU-aaaa, 00000000:01:00.0, NVIDIA GeForce RTX 3090, 1024, 37, 61\n';
+  let frame = 0;
+  const budgets = [];
+  // The commands as a runner that is told what to do: the second frame's nvidia-smi is killed at its time, as `limited` does.
+  const run = async (command, args, budget) => {
+    budgets.push(budget);
+    if (command === 'lspci') return { stdout: lspci };
+    if (frame === 1) throw Object.assign(new Error('Command failed: nvidia-smi'), { killed: true, signal: 'SIGKILL' });
+    return { stdout: smi };
+  };
+  const sampler = createSampler(probes({ probeTimeoutMs: 1000, gpu: async timeout => { try { return await linuxGpuProbe(timeout, undefined, run); } finally { frame++; } } }));
+  const ids = result => result.samples.filter(s => s.seriesId.startsWith('gpu.')).map(s => s.seriesId);
+  const up = await sampler.sample(), down = await sampler.sample(), back = await sampler.sample();
+  assert.deepEqual(ids(up), ['gpu.0000-01-00-0.usage', 'gpu.0000-01-00-0.memory.used', 'gpu.0000-01-00-0.temperature']);
+  assert.deepEqual(ids(down), ids(up));
+  assert.deepEqual(ids(back), ids(up));
+  assert.deepEqual([byId(up, 'gpu.0000-01-00-0.usage').value, byId(down, 'gpu.0000-01-00-0.usage').quality, byId(back, 'gpu.0000-01-00-0.usage').value], [37, 'unsupported', 37]);
+  assert.ok(budgets.length === 6 && budgets.every(budget => budget > 0 && budget < 1000), 'the commands get less than the probe');
+});
+
+test('the record command reads /proc/diskstats alone: no sysfs generation, which a restricted container may not give', { skip: platform() !== 'linux' }, async () => {
+  const counters = await diskCounters();
+  assert.ok(Object.keys(counters).length > 0);
+  for (const counter of Object.values(counters)) assert.equal('generation' in counter, false);
 });
