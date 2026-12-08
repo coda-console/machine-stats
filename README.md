@@ -5,12 +5,17 @@ Coda 的「机器负载」插件：在资源页展示 CPU、内存、磁盘、�
 
 ## 安装与使用
 
-在 Coda「设置 › 插件 › 机器负载」启用。需要 Coda 6 或更新（`engines.coda`）。
+在 Coda「设置 › 插件 › 机器负载」启用。需要 Coda 17 或更新（`engines.coda`）。
 插件的记录命令 `scripts/resource.mjs` 把本机的读数写成 `coda/resource@1` 记录：每个类型一条，`key` 与 `spec.type` 是类型 ID，资源页只读这些记录。
 Coda 在启动、插件安装或更新、设置改动、打开资源页与点「刷新」时运行它，一次读完全部类型：CPU、磁盘读写与网络速度取两秒采样窗口的平均值，其余当场读。
 没有写 `every`：插件不定时采集，也没有常驻采样；读数是上一次运行时的，页面不打开、不刷新就不更新。
 资源页工具栏的「显示的资源」里每个类型一个开关，保存在所看的机器上。资源页上没有「默认不显示」的写法，没选过的类型都显示；
 所以从 2.1.0 起交换空间、磁盘读写、GPU、电池、风扇这 5 个也默认显示，在这里关掉即可（此前开过、关过的选择照旧保留）。
+
+2.2.0 起插件另有一个模块（`main.mjs`），可选实现 `metrics/source@1`：装了「指标」插件（`metrics`）时，把这台机器登记成观测来源（`key` 为本机 ID 的小写），并在 `sample` 请求时给出读数：
+CPU、内存、交换空间、每卷磁盘容量、GPU 与温度是当前值（`gauge`）；磁盘读写与默认网卡的收发是系统原始累计字节（`counter`），速率由 `metrics` 换算，这里不做差分。
+`resetToken` 取开机标识（macOS `kern.boottime`、Linux `boot_id`，读不到则用本进程生成的固定值），网络再拼上默认网卡名。传感器读不到时 `quality` 为 `unsupported`、`value` 为 `null`，不写成零。
+模块只在被请求时采集，不读写记录命令的任何东西；没装 `metrics` 时模块什么都不做。需要 Coda 17 或更新。
 
 支持依赖包插件的 Coda 版本，可在插件菜单里「检查更新」，更新或回退独立于 Coda 发版。
 旧版 Coda 若尚未登记本仓库来源，会拒绝安装同名外部插件，需要先更新 Coda。
@@ -47,7 +52,7 @@ npm run sample
 ```
 
 `sample` 运行记录命令，打印这台机器的 `coda/resource@1` 记录（`[{ "key": …, "spec": … }]`）；它不需要运行 Coda 后端。
-`scripts/collect.mjs` 负责系统采集，`scripts/metrics.mjs` 将读数转换为记录，`scripts/resource.mjs` 是清单 `contributes.records` 里的记录命令。
+`scripts/observe.mjs` 与 `main.mjs` 是上面的 `metrics/source@1` 实现。`scripts/collect.mjs` 负责系统采集，`scripts/metrics.mjs` 将读数转换为记录，`scripts/resource.mjs` 是清单 `contributes.records` 里的记录命令。
 单元测试覆盖计数器增量、缺失读数、macOS 内存、卷发现、APFS 磁盘归属、电池功率，以及十个类型的记录；记录的校验用协议包（`@coda-console/protocol/validate`）里宿主校验记录的那一份：
 协议 schema、`spec.type` 与 `key` 相同、单条不超过 64 KiB。入口测试按宿主运行记录命令的方式真实读取当前机器。
 Coda 宿主的 `coda plugin check .` 查清单并运行一次记录命令。

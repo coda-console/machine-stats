@@ -21,7 +21,12 @@ async function resourceRecords(kind, env) {
 }
 
 test('the manifest has Coda write the resource records by one command, and declares no resources of its own', () => {
-  assert.equal(manifest.engines.coda, 6);
+  assert.equal(manifest.engines.coda, 17);
+  assert.equal(manifest.main, 'main.mjs');
+  assert.deepEqual(manifest.activationEvents, ['onStartupFinished']);
+  assert.deepEqual(manifest.uses, { 'coda/machine@1': ['read'] });
+  assert.deepEqual(manifest.contributes.optionalProtocolImplementations, ['metrics/source@1']);
+  assert.ok(manifest.files.includes('main.mjs'));
   assert.equal(manifest.contributes.resources, undefined);
   assert.deepEqual(manifest.contributes.protocolImplementations, ['coda/resource@1']);
   assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
