@@ -1,7 +1,7 @@
 import si from 'systeminformation';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, realpath } from 'node:fs/promises';
 import { cpus, totalmem, freemem, networkInterfaces, platform } from 'node:os';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ async function plist(command, args) {
   });
   return JSON.parse(json);
 }
-function cpu() {
+export function cpu() {
   return cpus().reduce((n, c) => ({ idle: n.idle + c.times.idle, total: n.total + Object.values(c.times).reduce((a, b) => a + b, 0) }), { idle: 0, total: 0 });
 }
 export function memoryFromMac(text, total, swapText) {
@@ -33,7 +33,7 @@ export function memoryFromMac(text, total, swapText) {
   return { total, available: Number.isFinite(used) ? Math.min(total, Math.max(0, total - used)) : null,
     swap: swap ? Number(swap[1]) * 1024 ** (swap[2] === 'G' ? 3 : 2) : null };
 }
-async function memory() {
+export async function memory() {
   if (mac) {
     const [vm, swap] = await Promise.all([run('/usr/bin/vm_stat', []), attempt(() => run('/usr/sbin/sysctl', ['-n', 'vm.swapusage']), '')]);
     return memoryFromMac(vm, totalmem(), swap);
@@ -57,7 +57,7 @@ export function storageTree(nodes) {
   }
   walk(nodes); return media;
 }
-async function diskCounters() {
+export async function diskCounters() {
   if (mac) return storageTree(await plist('/usr/sbin/ioreg', ['-r', '-c', 'IOBlockStorageDriver', '-a', '-l']));
   if (linux) return Object.fromEntries((await read('/proc/diskstats')).trim().split('\n').map(line => {
     const x = line.trim().split(/\s+/); return [x[2], { read: Number(x[5]) * 512, write: Number(x[9]) * 512 }];
@@ -73,16 +73,18 @@ export function visibleVolumes(volumes, os = platform(), roles = {}) {
     seen.add(v.fs); return true;
   });
 }
-async function volumes() {
+// The kernel's name of a mounted device (`/dev/mapper/vg0-home` is `dm-0` in /proc/diskstats); the path's own when it does not resolve.
+export const kernelName = fs => attempt(async () => basename(await realpath(fs)), basename(fs));
+export async function volumes() {
   const [fs, apfs] = await Promise.all([si.fsSize(), mac ? attempt(() => plist('/usr/sbin/diskutil', ['apfs', 'list', '-plist']), {}) : {}]);
-  const apfsVolumes = (apfs.Containers ?? []).flatMap(c => c.Volumes ?? []);
+  const apfsVolumes = (apfs.Containers ?? []).flatMap(c => (c.Volumes ?? []).map(v => ({ ...v, stores: (c.PhysicalStores ?? []).map(s => s.DeviceIdentifier) })));
   const roles = Object.fromEntries(apfsVolumes.map(v => [v.DeviceIdentifier, v.Roles]));
-  return visibleVolumes(fs, platform(), roles).map(v => {
+  return Promise.all(visibleVolumes(fs, platform(), roles).map(async v => {
     const volume = apfsVolumes.find(a => a.DeviceIdentifier === basename(v.fs));
-    return { id: id(volume?.APFSVolumeUUID ?? v.mount), device: basename(v.fs), name: volume?.Name ?? (v.mount === '/' ? '系统磁盘' : basename(v.mount)), total: v.size, available: v.available };
-  });
+    return { id: id(volume?.APFSVolumeUUID ?? v.mount), device: basename(v.fs), name: volume?.Name ?? (v.mount === '/' ? '系统磁盘' : basename(v.mount)), total: v.size, available: v.available, stores: volume?.stores ?? (linux ? [await kernelName(v.fs)] : undefined) };
+  }));
 }
-async function network() {
+export async function network() {
   const physical = networkInterfaces();
   const rows = await si.networkStats('*');
   return rows.filter(n => n.iface !== 'lo' && n.iface !== 'lo0' && physical[n.iface]?.some(a => !a.internal)).map(n => ({
@@ -95,7 +97,7 @@ async function sample(wanted) {
   const [net, disks] = await Promise.all([wanted.network ? attempt(network) : null, wanted.disks ? attempt(diskCounters, {}) : {}]);
   return { cpu: cpu(), network: net, disks, time: performance.now() };
 }
-async function gpu() {
+export async function gpu() {
   if (mac) {
     // PerformanceStatistics is numeric; reading only it avoids copying the registry's binary device properties.
     const text = await run('/usr/sbin/ioreg', ['-r', '-c', 'IOAccelerator', '-l']);

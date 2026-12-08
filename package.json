@@ -3,12 +3,16 @@
   "displayName": "机器负载",
   "description": "CPU、内存、磁盘、网络与温度读数",
   "icon": { "symbol": "cpu", "color": "green" },
-  "version": "2.1.0",
+  "version": "2.2.0",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
   "categories": ["机器与资源"],
   "contributes": {
     "protocolImplementations": ["coda/resource@1"],
-    "records": [{ "kind": "coda/resource@1", "command": "scripts/resource.mjs" }]
+    "records": [{ "kind": "coda/resource@1", "command": "scripts/resource.mjs" }],
+    "optionalProtocolImplementations": ["metrics/source@1"]
   },
+  "uses": { "coda/machine@1": ["read"] },
   "dependencies": {
     "systeminformation": "5.33.15"
   },
@@ -19,7 +23,7 @@
   "type": "module",
   "engines": {
     "node": ">=24",
-    "coda": 6
+    "coda": 17
   },
   "repository": {
     "type": "git",
@@ -30,6 +34,7 @@
     "sample": "node scripts/resource.mjs"
   },
   "files": [
+    "main.mjs",
     "scripts"
   ]
 }

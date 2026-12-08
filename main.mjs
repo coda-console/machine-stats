@@ -1,0 +1,69 @@
+// 机器负载的模块：可选实现 `metrics/source@1`。装了 `metrics` 时，把这台机器登记成一个观测来源，并按 `sample` 的请求给出读数；
+// 没装就什么都不做。记录命令（scripts/resource.mjs）不受影响，两者互不读写对方的任何状态。
+import { hostname } from 'node:os';
+import { createSampler } from './scripts/observe.mjs';
+
+const SOURCE = 'metrics/source@1', MACHINE = 'coda/machine@1';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const report = what => error => console.error(`机器负载：${what}：${error?.message ?? error}`);
+let disposables = [];
+
+// `sampler` 只为测试里换掉真实采集。
+export async function activate(coda, { sampler = createSampler() } = {}) {
+  let machine = null, status = { state: 'idle', lastSampleAt: null }, stopped = false, publishing = null, queued = false;
+
+  disposables.push({ dispose() { stopped = true; } });
+  const publish = () => {
+    if (stopped) return Promise.resolve();
+    if (publishing) { queued = true; return publishing; }
+    publishing = (async () => {
+      do {
+        queued = false;
+        if (stopped) break;
+        const items = machine ? [{ key: machine.id, spec: { objectId: `coda://machines/${machine.id}`, name: machine.name, sourceType: 'machine', intervalSeconds: 10 }, status }] : [];
+        try { await coda.replace(SOURCE, items); } catch (error) { report('登记观测来源失败')(error); }
+      } while (queued);
+    })().finally(() => { publishing = null; });
+    return publishing;
+  };
+
+  const apply = entry => {
+    if (!entry || typeof entry.id !== 'string' || !UUID.test(entry.id)) return;
+    const next = { id: entry.id.toLowerCase(), name: (typeof entry.spec?.name === 'string' && entry.spec.name.trim() || hostname() || 'machine').slice(0, 128) };
+    if (machine?.id === next.id && machine.name === next.name) return;
+    machine = next;
+    publish();
+  };
+
+  try {
+    disposables.push(coda.handle(SOURCE, 'sample', async () => {
+      try {
+        const { samples, observedAt } = await sampler.sample();
+        status = { state: 'ok', lastSampleAt: observedAt };
+        publish();
+        return { samples };
+      } catch (error) {
+        status = { state: 'error', lastSampleAt: status.lastSampleAt, error: String(error?.message || error || 'unreadable').slice(0, 500) };
+        publish();
+        throw error;
+      }
+    }));
+  } catch (error) {
+    if (error?.code === 'not_found') return;
+    throw error;
+  }
+
+  apply((await coda.list(MACHINE, { scope: 'local' })).find(entry => entry?.local));
+  const watch = await coda.watch(MACHINE, ({ type, entry }) => {
+    if (stopped || entry?.local === false) return;
+    if (type !== 'DELETED') return apply(entry);
+    if (machine && entry?.id?.toLowerCase() === machine.id) { machine = null; publish(); }
+  }, { scope: 'local' });
+  disposables.push(watch);
+  if (stopped) watch.dispose();
+}
+
+export function deactivate() {
+  for (const disposable of disposables) disposable.dispose();
+  disposables = [];
+}

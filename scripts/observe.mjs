@@ -1,0 +1,153 @@
+// The `metrics/source@1` samples of this machine (main.mjs): the series `sample` answers with, read once per call, only on
+// request. It shares collect.mjs's read-only probes with the record command and keeps nothing of that command's: the one
+// state here is the last CPU ticks, in this process's memory. Counters (disk I/O, network bytes) are raw cumulative bytes,
+// which `metrics` turns into rates; nothing here differences them.
+import si from 'systeminformation';
+import { readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createHash, randomUUID } from 'node:crypto';
+import { platform } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
+import * as collect from './collect.mjs';
+
+const exec = promisify(execFile);
+const MAX_SAMPLES = 500;
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+const text = (value, max) => String(value).slice(0, max);
+const percent = (part, whole) => finite(part) && finite(whole) && whole > 0 ? Math.min(100, Math.max(0, 100 * part / whole)) : null;
+const message = error => text(error?.message || error || 'unreadable', 500);
+
+// What identifies this boot of the machine, read once: it stays the same across samples, and changes when the counters restart.
+async function readBootToken() {
+  try {
+    if (platform() === 'darwin') {
+      const { stdout } = await exec('/usr/sbin/sysctl', ['-n', 'kern.boottime'], { timeout: 2500 });
+      const sec = /sec\s*=\s*(\d+)/.exec(stdout)?.[1];
+      if (sec) return sec;
+    } else if (platform() === 'linux') {
+      const id = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+      if (id) return id;
+    }
+  } catch {}
+  return randomUUID();
+}
+
+// The cumulative bytes of each interface, from what the system itself prints: a failed command or text with no interface is a
+// failure to read, never a counter at zero.
+const interfaces = rows => { if (!rows.length) throw new Error('读不到任何网卡的累计字节'); return rows; };
+export function parseProcNetDev(content) {
+  return interfaces(content.split('\n').flatMap(line => {
+    const [name, rest] = line.split(':');
+    const fields = rest?.trim().split(/\s+/).map(Number);
+    return fields?.length >= 9 && [fields[0], fields[8]].every(Number.isFinite) ? [{ id: name.trim(), read: fields[0], write: fields[8] }] : [];
+  }));
+}
+// `netstat -ibn`: the `<Link#n>` row of each interface ends in Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll, with or without an address before them.
+export function parseNetstat(content) {
+  return interfaces(content.split('\n').flatMap(line => {
+    const fields = line.trim().split(/\s+/), counters = fields.slice(-7).map(Number);
+    return fields.length >= 10 && fields[2].startsWith('<Link#') && [counters[2], counters[5]].every(Number.isFinite)
+      ? [{ id: fields[0].replace(/\*$/, ''), read: counters[2], write: counters[5] }] : [];
+  }));
+}
+async function readNetworkCounters() {
+  if (platform() === 'linux') return parseProcNetDev(await readFile('/proc/net/dev', 'utf8'));
+  if (platform() === 'darwin') return parseNetstat((await exec('/usr/sbin/netstat', ['-ibn'], { timeout: 2500, maxBuffer: 8 * 1024 * 1024 })).stdout);
+  throw new Error('这个系统读不到网卡的累计字节');
+}
+async function readDefaultInterface() {
+  const name = await si.networkInterfaceDefault();
+  if (!name) throw new Error('默认网卡不可读');
+  return name;
+}
+
+const probes = {
+  cpu: collect.cpu, memory: collect.memory, volumes: collect.volumes, diskCounters: collect.diskCounters, networkCounters: readNetworkCounters,
+  gpu: collect.gpu, temperature: async () => (await si.cpuTemperature()).main,
+  defaultInterface: readDefaultInterface, bootToken: readBootToken,
+};
+
+// A sampler of its own state: `sample()` answers `{ samples }`; calls made while one runs share it.
+export function createSampler(overrides = {}) {
+  const deps = { ...probes, now: Date.now, delay: sleep, baseline: 200, ...overrides };
+  let previous = null, running = null, bootToken = null;
+
+  // The usage of the CPU since the ticks last read; the first time (or when no time has passed) over a short window.
+  async function cpuUsage() {
+    let now = deps.cpu();
+    if (!previous || now.total <= previous.total) { previous = now; await deps.delay(deps.baseline); now = deps.cpu(); }
+    const total = now.total - previous.total, idle = now.idle - previous.idle;
+    previous = now;
+    return total > 0 ? Math.min(100, Math.max(0, 100 * (1 - idle / total))) : null;
+  }
+
+  async function observe() {
+    bootToken ??= deps.bootToken();
+    const boot = await bootToken, observedAt = deps.now();
+    const samples = [];
+    // One reading of a group: `null` as `value` is unsupported (the sensor gives none), a failure is an error.
+    const add = (seriesId, name, unit, kind, group, value, extra = {}) => {
+      const sample = { seriesId: text(seriesId, 128), name: text(name, 128), unit, kind, observedAt, value: finite(value) ? value : null,
+        quality: finite(value) ? 'ok' : extra.error === undefined ? 'unsupported' : 'error' };
+      if (group) sample.group = group;
+      if (extra.error !== undefined) sample.error = extra.error;
+      if (extra.overview) sample.overview = true;
+      if (extra.resetToken) sample.resetToken = text(extra.resetToken, 128);
+      samples.push(sample);
+    };
+    const settle = async fn => { try { return { value: await fn() }; } catch (error) { return { error: message(error) }; } };
+    const [cpu, memory, volumes, disks, network, defaultInterface, gpus, temperature] = await Promise.all([
+      settle(cpuUsage), settle(deps.memory), settle(deps.volumes), settle(deps.diskCounters), settle(deps.networkCounters),
+      settle(deps.defaultInterface), settle(deps.gpu), settle(deps.temperature)]);
+
+    add('cpu.usage', 'CPU 使用率', '%', 'gauge', 'cpu', cpu.value, { error: cpu.error, overview: true });
+    const mem = memory.value, used = mem && finite(mem.total) && finite(mem.available) ? mem.total - mem.available : null;
+    add('memory.usage', '内存使用率', '%', 'gauge', 'memory', percent(used, mem?.total), { error: memory.error, overview: true });
+    add('memory.used', '内存已用', 'B', 'gauge', 'memory', used, { error: memory.error });
+    add('memory.available', '内存可用', 'B', 'gauge', 'memory', mem?.available, { error: memory.error });
+    if (finite(mem?.swap) || memory.error) add('swap.used', '交换空间已用', 'B', 'gauge', 'memory', mem?.swap, { error: memory.error });
+
+    for (const v of volumes.value ?? []) {
+      add(`disk.${v.id}.usage`, `${v.name} 使用率`, '%', 'gauge', 'disk', percent(v.total - v.available, v.total));
+      add(`disk.${v.id}.available`, `${v.name} 可用`, 'B', 'gauge', 'disk', v.available);
+    }
+    // The physical disks under the volumes (an APFS volume's are its container's physical stores, a Linux one's its kernel name), each
+    // counted once; a mount with no counter of its own, like a virtual one, is not among them. The sum is only given when every one reads, and the reset token names them, so that a disk coming or going starts a new run.
+    const devices = new Map();
+    const diskError = disks.error ?? volumes.error;
+    for (const v of diskError ? [] : volumes.value) {
+      for (const store of v.stores?.length ? v.stores : [v.device]) {
+        const drive = disks.value[store]?.physical ?? store;
+        if (disks.value[drive]) devices.set(drive, disks.value[drive]);
+      }
+    }
+    const names = [...devices.keys()].sort().join(','), signature = names.length > 64 ? createHash('sha256').update(names).digest('hex').slice(0, 32) : names;
+    const total = key => {
+      let sum = 0;
+      for (const [drive, counter] of devices) if (finite(counter?.[key])) sum += counter[key]; else return { error: `磁盘 ${drive} 的累计字节不可读` };
+      return devices.size ? { value: sum } : {};
+    };
+    for (const [id, name, key] of [['disk.io.read', '磁盘读取', 'read'], ['disk.io.write', '磁盘写入', 'write']]) {
+      const { value, error } = total(key);
+      add(id, name, 'B', 'counter', 'disk', value, { error: diskError ?? error, resetToken: `${boot}:${signature}` });
+    }
+
+    const iface = defaultInterface.value, nic = network.value?.find(n => n.id === iface);
+    const netError = network.error ?? defaultInterface.error ?? (nic ? undefined : `找不到默认网卡 ${iface}`);
+    add('network.rx', '网络下载', 'B', 'counter', 'network', nic?.read, { error: netError, resetToken: `${boot}:${iface ?? ''}` });
+    add('network.tx', '网络上传', 'B', 'counter', 'network', nic?.write, { error: netError, resetToken: `${boot}:${iface ?? ''}` });
+
+    (gpus.value ?? []).forEach((g, i) => {
+      add(`gpu.${i}.usage`, `${g.name} 使用率`, '%', 'gauge', 'gpu', g.usage);
+      add(`gpu.${i}.memory.used`, `${g.name} 显存已用`, 'B', 'gauge', 'gpu', g.memory);
+      add(`gpu.${i}.temperature`, `${g.name} 温度`, '°C', 'gauge', 'temperature', g.temperature);
+    });
+    add('cpu.temperature', 'CPU 温度', '°C', 'gauge', 'temperature', temperature.value, { error: temperature.error });
+    const sent = samples.slice(0, MAX_SAMPLES);
+    if (!sent.some(s => s.quality === 'ok')) throw new Error(`没有有效读数：${sent.find(s => s.error)?.error ?? '各项都不支持'}`);
+    return { samples: sent, observedAt };
+  }
+
+  return { sample: () => running ??= observe().finally(() => { running = null; }) };
+}
