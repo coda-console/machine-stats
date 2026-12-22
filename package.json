@@ -2,22 +2,252 @@
   "name": "machine-stats",
   "displayName": "机器负载",
   "description": "CPU、内存、磁盘、网络与温度读数",
-  "icon": { "symbol": "cpu", "color": "green" },
-  "version": "2.2.0",
-  "main": "main.mjs",
-  "activationEvents": ["onStartupFinished"],
-  "categories": ["机器与资源"],
-  "contributes": {
-    "protocolImplementations": ["coda/resource@1"],
-    "records": [{ "kind": "coda/resource@1", "command": "scripts/resource.mjs" }],
-    "optionalProtocolImplementations": ["metrics/source@1"]
+  "icon": {
+    "symbol": "cpu",
+    "color": "green"
   },
-  "uses": { "coda/machine@1": ["read"] },
+  "version": "2.3.0",
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "categories": [
+    "机器与资源"
+  ],
+  "contributes": {
+    "protocols": [
+      {
+        "name": "machine-stats/hotspots@1",
+        "title": "高占用进程",
+        "description": "本机采样发现 CPU 使用率到 85% 后记下的进程快照：触发后另量约 1 秒，记这一秒里占用最多的 5 个进程，和累计 CPU 时间最长的 5 个。每分钟至多一份，保留 7 天、至多 2000 份；要装了观测存储（metrics）才有采样，也才有快照。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "title": "名称",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": false
+        },
+        "resource": {
+          "columns": [
+            "name"
+          ],
+          "symbol": "flame"
+        },
+        "operations": {
+          "list": {
+            "safe": true,
+            "description": "查一段时间里 CPU 高时是哪些程序在占：按触发它的那次采样的时刻（at，与 metrics 里 CPU 使用率那个点的时刻相同）筛选，返回 UTC 半开区间 [from, to) 里的快照，新的在前。进程排名和 usage 都是那次采样之后、快照自己的 from 到 to 约 1 秒里量的，不是触发它的那段采样：usage 明显低于 triggerUsage 时，肇因可能已经结束，不在榜上。空数组只表示没有可返回的快照，不能据此断定 CPU 不高：没到 85%、没在采样、离上一份不到一分钟、采集失败、已过期或超量清掉，都会是空的，CPU 是否高要看 metrics 的 CPU 使用率。byCpu 按这一秒的占用排，byCpuTime 按累计 CPU 时间排（用来找单次占用不高、但一直空转的进程）。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "起点（含），epoch 毫秒。"
+                },
+                "to": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "终点（不含），epoch 毫秒；默认现在。"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 200,
+                  "description": "最多几份，默认 20。"
+                }
+              },
+              "required": [
+                "from"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "snapshots": {
+                  "type": "array",
+                  "maxItems": 200,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "at": {
+                        "type": "integer",
+                        "description": "触发它的那次采样的时刻，epoch 毫秒，与 metrics 里 CPU 使用率那个点的时刻相同；查询按它筛选。"
+                      },
+                      "triggerUsage": {
+                        "type": "number",
+                        "description": "那次采样的整机 CPU 使用率，%；是到 at 为止一个采样周期的平均。"
+                      },
+                      "from": {
+                        "type": "integer",
+                        "description": "测量进程的起点，epoch 毫秒；在 at 之后，可能晚几秒。"
+                      },
+                      "to": {
+                        "type": "integer",
+                        "description": "测量进程的终点，epoch 毫秒。"
+                      },
+                      "usage": {
+                        "type": [
+                          "number",
+                          "null"
+                        ],
+                        "description": "from 到 to 之间的整机 CPU 使用率，%；进程的用量都在这一段之内。读不到为 null。"
+                      },
+                      "byCpu": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "type": "string",
+                              "description": "程序名（一般是系统内核记的短名，macOS 至多 16 字节、Linux 至多 15 字节），不含路径与命令行。"
+                            },
+                            "pid": {
+                              "type": "integer"
+                            },
+                            "cpu": {
+                              "type": "number",
+                              "description": "from 到 to 之间读到的 CPU 用量占这段时间的比例，单核为 100，可以超过 100。读进程表要花时间，读之外的用量没计入，所以会略偏低。"
+                            },
+                            "cpuSeconds": {
+                              "type": "number",
+                              "description": "启动以来累计用掉的 CPU 时间，秒。"
+                            },
+                            "startedAt": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ],
+                              "description": "启动时间，epoch 毫秒；读不到为 null。"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "pid",
+                            "cpu",
+                            "cpuSeconds",
+                            "startedAt"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "description": "from 到 to 之间占用最多的，这期间已结束的不在内。"
+                      },
+                      "byCpuTime": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "type": "string",
+                              "description": "程序名（一般是系统内核记的短名，macOS 至多 16 字节、Linux 至多 15 字节），不含路径与命令行。"
+                            },
+                            "pid": {
+                              "type": "integer"
+                            },
+                            "cpu": {
+                              "type": "number",
+                              "description": "from 到 to 之间读到的 CPU 用量占这段时间的比例，单核为 100，可以超过 100。读进程表要花时间，读之外的用量没计入，所以会略偏低。"
+                            },
+                            "cpuSeconds": {
+                              "type": "number",
+                              "description": "启动以来累计用掉的 CPU 时间，秒。"
+                            },
+                            "startedAt": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ],
+                              "description": "启动时间，epoch 毫秒；读不到为 null。"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "pid",
+                            "cpu",
+                            "cpuSeconds",
+                            "startedAt"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "description": "累计 CPU 时间最长的。"
+                      }
+                    },
+                    "required": [
+                      "at",
+                      "triggerUsage",
+                      "from",
+                      "to",
+                      "usage",
+                      "byCpu",
+                      "byCpuTime"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "description": "这段时间里还有更早的快照没列出，缩小范围或调大 limit。"
+                }
+              },
+              "required": [
+                "snapshots",
+                "truncated"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": {
+            "title": "查询本机 CPU 高时占用最多的进程（只有程序名）",
+            "read": true,
+            "sessions": true,
+            "operations": [
+              "list"
+            ]
+          }
+        }
+      }
+    ],
+    "protocolImplementations": [
+      "coda/resource@1",
+      "machine-stats/hotspots@1"
+    ],
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ],
+    "optionalProtocolImplementations": [
+      "metrics/source@1"
+    ]
+  },
+  "uses": {
+    "coda/machine@1": [
+      "read"
+    ]
+  },
   "dependencies": {
     "systeminformation": "5.33.15"
   },
   "devDependencies": {
-    "@coda-console/protocol": "6.23.0"
+    "@coda-console/protocol": "6.89.0"
   },
   "private": true,
   "type": "module",

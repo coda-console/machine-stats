@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { resourceRecordsProblem } from '@coda-console/protocol/validate';
+import { manifestProblem, resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { TITLES, TYPES } from '../scripts/metrics.mjs';
 
 const run = promisify(execFile);
@@ -28,7 +28,9 @@ test('the manifest has Coda write the resource records by one command, and decla
   assert.deepEqual(manifest.contributes.optionalProtocolImplementations, ['metrics/source@1']);
   assert.ok(manifest.files.includes('main.mjs'));
   assert.equal(manifest.contributes.resources, undefined);
-  assert.deepEqual(manifest.contributes.protocolImplementations, ['coda/resource@1']);
+  assert.deepEqual(manifest.contributes.protocolImplementations, ['coda/resource@1', 'machine-stats/hotspots@1']);
+  assert.deepEqual(manifest.contributes.protocols.map(p => p.name), ['machine-stats/hotspots@1']);
+  assert.equal(manifestProblem(manifest), null);
   assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
   assert.ok(statSync(new URL('../scripts/resource.mjs', import.meta.url)).mode & 0o111, 'the record command is executable');
   assert.match(readFileSync(new URL('../scripts/resource.mjs', import.meta.url), 'utf8'), /^#!\/usr\/bin\/env node\n/);

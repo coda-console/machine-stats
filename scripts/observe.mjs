@@ -7,9 +7,10 @@ import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { platform } from 'node:os';
+import { cpus, loadavg, platform } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as collect from './collect.mjs';
+import { counts } from './processes.mjs';
 
 const exec = promisify(execFile);
 const MAX_SAMPLES = 500;
@@ -69,7 +70,11 @@ async function readDefaultInterface() {
   return name;
 }
 
+// Windows has no load average: Node.js answers zeros there, which are not a reading.
+const readLoad = () => platform() === 'win32' ? null : loadavg();
+
 const probes = {
+  load: readLoad, cores: () => cpus().length || null, processes: counts,
   cpu: collect.cpu, memory: collect.memory, volumes: collect.volumes, diskCounters: () => collect.diskCounters({ generations: true }), networkCounters: readNetworkCounters,
   gpu: collect.gpu, temperature: async () => (await si.cpuTemperature()).main,
   defaultInterface: readDefaultInterface, bootToken: readBootToken, diskInstance: collect.blockInstance,
@@ -126,11 +131,17 @@ export function createSampler(overrides = {}) {
       samples.push(sample);
     };
     const settle = async (name, fn) => { try { return { value: await within(name, fn) }; } catch (error) { return { error: message(error) }; } };
-    const [cpu, memory, volumes, disks, network, defaultInterface, gpus, temperature] = await Promise.all([
+    const [cpu, memory, volumes, disks, network, defaultInterface, gpus, temperature, load, cores, processes] = await Promise.all([
       settle('cpu', cpuUsage), settle('memory', deps.memory), settle('volumes', () => deps.volumes(deps.probeTimeoutMs)), settle('diskCounters', deps.diskCounters), settle('networkCounters', deps.networkCounters),
-      settle('defaultInterface', deps.defaultInterface), settle('gpu', () => deps.gpu(deps.probeTimeoutMs)), settle('temperature', deps.temperature)]);
+      settle('defaultInterface', deps.defaultInterface), settle('gpu', () => deps.gpu(deps.probeTimeoutMs)), settle('temperature', deps.temperature),
+      settle('load', deps.load), settle('cores', deps.cores), settle('processes', deps.processes)]);
 
     add('cpu.usage', 'CPU 使用率', '%', 'gauge', 'cpu', cpu.value, { error: cpu.error, overview: true });
+    // What the usage does not tell once it is at 100%: how much is waiting. The load is to be read against the cores.
+    [1, 5, 15].forEach((minutes, i) => add(`load.${minutes}m`, `${minutes} 分钟负载`, '', 'gauge', 'cpu', load.value?.[i], { error: load.error }));
+    add('cpu.cores', '逻辑核数', '', 'gauge', 'cpu', cores.value, { error: cores.error });
+    add('processes.total', '进程数', '', 'gauge', 'processes', processes.value?.total, { error: processes.error });
+    add('processes.runnable', '可运行进程数', '', 'gauge', 'processes', processes.value?.runnable, { error: processes.error });
     const mem = memory.value, used = mem && finite(mem.total) && finite(mem.available) ? mem.total - mem.available : null;
     add('memory.usage', '内存使用率', '%', 'gauge', 'memory', percent(used, mem?.total), { error: memory.error, overview: true });
     add('memory.used', '内存已用', 'B', 'gauge', 'memory', used, { error: memory.error });
@@ -188,7 +199,8 @@ export function createSampler(overrides = {}) {
     });
     add('cpu.temperature', 'CPU 温度', '°C', 'gauge', 'temperature', temperature.value, { error: temperature.error });
     const sent = samples.slice(0, MAX_SAMPLES);
-    if (!sent.some(s => s.quality === 'ok')) throw new Error(`没有有效读数：${sent.find(s => s.error)?.error ?? '各项都不支持'}`);
+    // The number of cores is a fact of the machine, not a reading: it alone does not make a sample.
+    if (!sent.some(s => s.quality === 'ok' && s.seriesId !== 'cpu.cores')) throw new Error(`没有有效读数：${sent.find(s => s.error)?.error ?? '各项都不支持'}`);
     return { samples: sent, observedAt };
   }
 
