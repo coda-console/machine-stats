@@ -49,6 +49,7 @@ function probes(over = {}) {
     defaultInterface: async () => 'en0',
     gpu: async () => [{ name: 'GPU 1', usage: 12, memory: 3e6, temperature: null }],
     temperature: async () => null,
+    load: () => [3.5, 2.25, 1], cores: () => 8, processes: async () => ({ total: 420, runnable: 3 }),
     diskInstance: async () => undefined,
     bootToken: async () => '1700000000',
     delay: async () => {}, now: () => 1_700_000_000_123,
@@ -62,10 +63,11 @@ test('sample answers the series of the contract: only its fields, and what the m
   assert.equal(resultProblem(result), null);
   const ids = result.samples.map(s => s.seriesId);
   assert.equal(new Set(ids).size, ids.length);
-  assert.deepEqual(ids, ['cpu.usage', 'memory.usage', 'memory.used', 'memory.available', 'swap.used', 'disk.abc.usage', 'disk.abc.available',
+  assert.deepEqual(ids, ['cpu.usage', 'load.1m', 'load.5m', 'load.15m', 'cpu.cores', 'processes.total', 'processes.runnable', 'memory.usage', 'memory.used', 'memory.available', 'swap.used', 'disk.abc.usage', 'disk.abc.available',
     'disk.io.read', 'disk.io.write', 'network.rx', 'network.tx', 'gpu.gpu-1.usage', 'gpu.gpu-1.memory.used', 'gpu.gpu-1.temperature', 'cpu.temperature']);
   const get = id => byId(result, id);
   assert.deepEqual(get('cpu.usage'), { seriesId: 'cpu.usage', name: 'CPU 使用率', unit: '%', kind: 'gauge', observedAt: 1_700_000_000_123, value: 75, quality: 'ok', group: 'cpu', overview: true });
+  assert.deepEqual(['load.1m', 'load.5m', 'load.15m', 'cpu.cores', 'processes.total', 'processes.runnable'].map(id => get(id).value), [3.5, 2.25, 1, 8, 420, 3]);
   assert.equal(get('memory.usage').value, 75);
   assert.equal(get('memory.usage').overview, true);
   assert.equal(get('memory.used').value, 24 * GB);
@@ -207,6 +209,13 @@ test('what the sensors do not give is unsupported with no value, not zero; what 
   assert.equal(byId(none, 'cpu.temperature').value, 55);
 });
 
+test('a load, a count of cores or of processes that does not read is said so, never a zero', async () => {
+  const result = await createSampler(probes({ load: () => null, cores: () => null, processes: async () => { throw new Error('ps 坏了'); } })).sample();
+  assert.equal(resultProblem(result), null);
+  for (const id of ['load.1m', 'load.5m', 'load.15m', 'cpu.cores']) assert.deepEqual([byId(result, id).value, byId(result, id).quality], [null, 'unsupported'], id);
+  for (const id of ['processes.total', 'processes.runnable']) assert.deepEqual([byId(result, id).quality, byId(result, id).error], ['error', 'ps 坏了'], id);
+});
+
 test('series ids and names stay within their limits, and the batch within 500', async () => {
   const volumes = Array.from({ length: 300 }, (_, i) => ({ id: `v${i}`.padEnd(100, 'x'), device: `d${i}`, name: '长'.repeat(200), total: 10, available: 5 }));
   const result = await createSampler(probes({ volumes: async () => volumes })).sample();
@@ -216,7 +225,7 @@ test('series ids and names stay within their limits, and the batch within 500', 
 
 test('every probe failing is a failed sample, not a sample of errors; one failing only is that series', async () => {
   const failing = () => { throw new Error('探测失败'); };
-  const dead = probes({ cpu: failing, memory: failing, volumes: failing, diskCounters: failing, networkCounters: failing, defaultInterface: failing, gpu: failing, temperature: failing });
+  const dead = probes({ cpu: failing, memory: failing, volumes: failing, diskCounters: failing, networkCounters: failing, defaultInterface: failing, gpu: failing, temperature: failing, load: failing, processes: failing });
   await assert.rejects(createSampler(dead).sample(), /没有有效读数：探测失败/);
   const one = await createSampler(probes({ gpu: failing })).sample();
   assert.equal(byId(one, 'cpu.usage').quality, 'ok');
@@ -233,17 +242,19 @@ test('concurrent samples share one read', async () => {
   assert.equal(reads, 2);
 });
 
-test('the sampling code reads and writes no files of its own, nor the record command', () => {
+test('the sampling code writes no files, nor uses the record command; the module leaves its state to hotspots.mjs', () => {
   for (const file of ['../scripts/observe.mjs', '../main.mjs']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
-    assert.doesNotMatch(source, /writeFile|appendFile|createWriteStream|mkdir|rename\(|unlink|resource\.mjs'|coda\.plugin\.state/, file);
+    assert.doesNotMatch(source, /writeFile|appendFile|createWriteStream|mkdir|rename\(|unlink|resource\.mjs'/, file);
   }
 });
 
 // A host as the module sees it: records of coda/machine@1, the writes of the source records, the handlers and watchers.
 function host({ machines = [], hasMetrics = true, replaceFails = false } = {}) {
-  const writes = [], handlers = {}, watchers = [], disposed = { handle: 0, watch: 0 };
+  const writes = [], handlers = {}, watchers = [], disposed = { handle: 0, watch: 0 }, puts = [];
   const coda = {
+    plugin: { state: join(tmpdir(), 'machine-stats-unused') },
+    async put(ref, value) { puts.push([ref, value]); return { id: 'r1' }; },
     handle(kind, operation, handler) {
       if (!hasMetrics) throw Object.assign(new Error('no such protocol'), { code: 'not_found' });
       handlers[`${kind}/${operation}`] = handler;
@@ -253,7 +264,7 @@ function host({ machines = [], hasMetrics = true, replaceFails = false } = {}) {
     async watch(kind, fn, filter) { assert.deepEqual([kind, filter], ['coda/machine@1', { scope: 'local' }]); watchers.push(fn); return { dispose() { disposed.watch++; } }; },
     async replace(kind, items) { if (replaceFails) throw new Error('replace failed'); writes.push([kind, structuredClone(items)]); return []; },
   };
-  return { coda, writes, handlers, watchers, disposed, sample: () => handlers['metrics/source@1/sample']({}) };
+  return { coda, puts, writes, handlers, watchers, disposed, sample: () => handlers['metrics/source@1/sample']({}) };
 }
 const machine = (over = {}) => ({ id: ID, local: true, spec: { name: 'Mac Studio' }, ...over });
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -366,7 +377,7 @@ test('when every probe fails the source goes to the error status through the rea
   const h = host({ machines: [machine()] });
   let broken = false;
   const failing = () => { throw new Error('探测失败'.repeat(200)); };
-  const good = probes(), sampler = createSampler({ ...good, ...Object.fromEntries(['cpu', 'memory', 'volumes', 'diskCounters', 'networkCounters', 'defaultInterface', 'gpu', 'temperature']
+  const good = probes(), sampler = createSampler({ ...good, ...Object.fromEntries(['cpu', 'memory', 'volumes', 'diskCounters', 'networkCounters', 'defaultInterface', 'gpu', 'temperature', 'load', 'processes']
     .map(name => [name, (...args) => broken ? failing() : good[name](...args)])), now: () => (broken ? 2222 : 1111) });
   await activate(h.coda, { sampler });
   assert.equal((await h.sample()).samples.length > 0, true);
@@ -387,6 +398,7 @@ test('a sample with no valid reading is a failed one even when some probes answe
   const sampler = createSampler({ ...good,
     cpu: (...args) => broken ? failing() : good.cpu(...args), memory: (...args) => broken ? failing() : good.memory(...args),
     networkCounters: (...args) => broken ? failing() : good.networkCounters(...args), volumes: async () => broken ? [] : good.volumes(), diskCounters: async () => broken ? {} : good.diskCounters(),
+    load: () => broken ? null : good.load(), processes: async () => broken ? failing() : good.processes(),
     gpu: async () => broken ? [] : good.gpu(), now: () => broken ? 2222 : 1111 });
   await activate(h.coda, { sampler });
   await h.sample();
@@ -404,6 +416,7 @@ test('the readings are judged as they are sent: a valid one cut off by the limit
   const good = probes(), failing = () => { throw new Error('探测失败'); };
   const unreadable = Array.from({ length: 300 }, (_, i) => ({ id: `v${i}`, device: `d${i}`, name: 'V', total: null, available: null }));
   const sampler = createSampler({ ...good, cpu: (...args) => broken ? failing() : good.cpu(...args), memory: (...args) => broken ? failing() : good.memory(...args),
+    load: () => broken ? null : good.load(), processes: async () => broken ? failing() : good.processes(),
     volumes: async () => broken ? unreadable : good.volumes(), temperature: async () => 55, now: () => broken ? 2222 : 1111 });
   await activate(h.coda, { sampler });
   assert.equal(byId(await h.sample(), 'cpu.temperature').value, 55);
@@ -421,13 +434,13 @@ test('deactivate disposes the handler and the watch, and nothing is published af
   await settle();
   const count = h.writes.length;
   deactivate();
-  assert.deepEqual(h.disposed, { handle: 1, watch: 1 });
+  assert.deepEqual(h.disposed, { handle: 2, watch: 1 });
   h.watchers[0]({ type: 'MODIFIED', id: ID, entry: machine({ spec: { name: '之后' } }) });
   await h.sample();
   await settle();
   assert.equal(h.writes.length, count);
   deactivate();
-  assert.deepEqual(h.disposed, { handle: 1, watch: 1 });
+  assert.deepEqual(h.disposed, { handle: 2, watch: 1 });
 });
 
 test('a watch that is given after deactivate is disposed at once', async () => {
