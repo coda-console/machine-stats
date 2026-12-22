@@ -34,14 +34,14 @@ export class Hotspots {
     if (this.prunedAt !== null && this.now() - this.prunedAt < PRUNE_MS) return;
     if (this.db || existsSync(this.#file)) this.#prune(this.#open()); else this.prunedAt = this.now();
   }
-  // `usage`: the CPU's usage a sample read, null when it did not. The snapshot is taken beside the sample, which does not wait for it;
+  // `usage`: the CPU's usage a sample read, null when it did not; `at`: the time that sample gives its readings, so that a snapshot is
+  // found by the time of the reading it belongs to, however long the sample's other probes took. The snapshot is taken beside the sample, which does not wait for it;
   // the promise is of its end, for the tests. It never throws.
-  offer(usage) {
+  offer(usage, at) {
     if (this.closed || this.running) return this.running ?? Promise.resolve();
-    return this.running = this.#take(usage).catch(error => console.error(`机器负载：记录高占用进程失败：${error?.message ?? error}`)).finally(() => { this.running = null; });
+    return this.running = this.#take(usage, at).catch(error => console.error(`机器负载：记录高占用进程失败：${error?.message ?? error}`)).finally(() => { this.running = null; });
   }
-  async #take(usage) {
-    const at = this.now();
+  async #take(usage, at) {
     this.#tidy();
     if (!(usage >= THRESHOLD)) return;
     // Tried once a minute whether it works or not; the last one kept counts over a restart too. A clock set back does not hold it.
@@ -54,7 +54,7 @@ export class Hotspots {
     db.prepare('INSERT OR REPLACE INTO snapshots (at, data) VALUES (?, ?)').run(at, JSON.stringify({ triggerUsage: Number(usage.toFixed(1)), ...found }));
     this.#prune(db);
   }
-  // The snapshots set off in [from, to), the latest first: `{ snapshots, truncated }`, truncated when there are more than `limit`.
+  // The snapshots whose sample is of [from, to), the latest first: `{ snapshots, truncated }`, truncated when there are more than `limit`.
   list({ from, to = this.now() + 1, limit = 20 }) {
     if (!this.db && !existsSync(this.#file)) return { snapshots: [], truncated: false };
     const rows = this.#open().prepare('SELECT at, data FROM snapshots WHERE at >= ? AND at < ? ORDER BY at DESC LIMIT ?').all(Math.max(from, this.now() - KEEP_MS), to, limit + 1);

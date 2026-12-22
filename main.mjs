@@ -55,7 +55,7 @@ export async function activate(coda, { sampler = createSampler(), hotspots = new
         status = { state: 'ok', lastSampleAt: observedAt };
         publish();
         // 不等它：取进程快照不拖慢这次采样。
-        hotspots.offer(samples.find(s => s.seriesId === 'cpu.usage')?.value ?? null);
+        hotspots.offer(samples.find(s => s.seriesId === 'cpu.usage')?.value ?? null, observedAt);
         return { samples };
       } catch (error) {
         status = { state: 'error', lastSampleAt: status.lastSampleAt, error: String(error?.message || error || 'unreadable').slice(0, 500) };

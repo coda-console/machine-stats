@@ -64,7 +64,7 @@ async function readAll() {
   if (!list.length) throw new Error('读不到进程列表');
   return list;
 }
-// What each process used in the `elapsed` seconds between two readings, as a share of one core. One not in the first (or another that took
+// What each process used between two readings, as a share of one core over `elapsed` seconds. One not in the first (or another that took
 // its PID) started since. It is told by its start as the system has it: Linux's boot time, and so `startedAt`, moves as the clock is set.
 export function between(before, after, elapsed) {
   const earlier = new Map(before.map(p => [`${p.pid}/${p.start}`, p.cpuSeconds]));
@@ -78,10 +78,11 @@ export async function named(p, link = pid => readlink(`/proc/${pid}/exe`)) {
   return file ? { ...p, name: basename(file.replace(/ \(deleted\)$/, '')) } : p;
 }
 
-// Every process over a window of its own, `{ from, to, usage, processes }`: the CPU of the whole machine (`usage`, %) and of each process
-// are both of that window, so that the one can be read against the other.
+// Every process over a window of its own, `{ from, to, usage, processes }`. The machine's counters are read outside the two readings of the
+// processes, so what a process is seen to use is always use of [from, to), counted in `usage` (%) as well. Reading the processes takes a
+// while, and what they use around it is not seen: over the whole window, a process's share comes out a little low, never high.
 export async function measure({ window = 1000, read = readAll, ticks = cpu, now = Date.now, clock = () => performance.now(), wait = sleep } = {}) {
-  const before = await read(), first = ticks(), from = now(), began = clock();
+  const from = now(), began = clock(), first = ticks(), before = await read();
   await wait(window);
   const after = await read(), last = ticks(), elapsed = Math.max(1, clock() - began), total = last.total - first.total;
   return { from, to: Math.round(from + elapsed), usage: total > 0 ? round(Math.min(100, Math.max(0, 100 * (1 - (last.idle - first.idle) / total))), 1) : null,
