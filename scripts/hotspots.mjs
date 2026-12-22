@@ -1,6 +1,6 @@
 // The snapshots of the processes that used the most CPU, taken when a sample finds the CPU busy: at most one a minute, kept 7 days
 // and 2000 at most, in `hotspots.sqlite` of the plugin's state directory. There is no timer: `offer` is called with each sample.
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { hottest } from './processes.mjs';
@@ -13,11 +13,12 @@ export class Hotspots {
     Object.assign(this, { dir, read, now, keep });
     this.running = null; this.prunedAt = null;
   }
-  // Opened by the first use, so that a machine never busy has no file until it is asked.
+  get #file() { return join(this.dir, 'hotspots.sqlite'); }
+  // Made by the first snapshot: a machine never busy has no file.
   #open() {
     if (this.db) return this.db;
     mkdirSync(this.dir, { recursive: true });
-    const db = new DatabaseSync(join(this.dir, 'hotspots.sqlite'));
+    const db = new DatabaseSync(this.#file);
     try {
       db.exec('PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS snapshots (at INTEGER PRIMARY KEY, data TEXT NOT NULL)');
     } catch (error) { db.close(); throw error; }
@@ -28,6 +29,11 @@ export class Hotspots {
     db.prepare('DELETE FROM snapshots WHERE at < ?').run(this.prunedAt - KEEP_MS);
     db.prepare('DELETE FROM snapshots WHERE at NOT IN (SELECT at FROM snapshots ORDER BY at DESC LIMIT ?)').run(this.keep);
   }
+  // What is too old goes once an hour, a file left by an earlier run's included, however quiet the machine is.
+  #tidy() {
+    if (this.prunedAt !== null && this.now() - this.prunedAt < PRUNE_MS) return;
+    if (this.db || existsSync(this.#file)) this.#prune(this.#open()); else this.prunedAt = this.now();
+  }
   // `usage`: the CPU's usage a sample read, null when it did not. The snapshot is taken beside the sample, which does not wait for it;
   // the promise is of its end, for the tests. It never throws.
   offer(usage) {
@@ -36,10 +42,8 @@ export class Hotspots {
   }
   async #take(usage) {
     const at = this.now();
-    if (!(usage >= THRESHOLD)) {
-      if (this.db && at - this.prunedAt >= PRUNE_MS) this.#prune(this.db);
-      return;
-    }
+    this.#tidy();
+    if (!(usage >= THRESHOLD)) return;
     // Tried once a minute whether it works or not; the last one kept counts over a restart too. A clock set back does not hold it.
     this.last ??= this.#open().prepare('SELECT max(at) AS at FROM snapshots').get().at;
     if (this.last !== null && at >= this.last && at - this.last < GAP_MS) return;
@@ -47,11 +51,12 @@ export class Hotspots {
     const found = await this.read();
     if (this.closed) return;
     const db = this.#open();
-    db.prepare('INSERT OR REPLACE INTO snapshots (at, data) VALUES (?, ?)').run(at, JSON.stringify({ usage: Number(usage.toFixed(1)), ...found }));
+    db.prepare('INSERT OR REPLACE INTO snapshots (at, data) VALUES (?, ?)').run(at, JSON.stringify({ triggerUsage: Number(usage.toFixed(1)), ...found }));
     this.#prune(db);
   }
-  // The snapshots of [from, to), the latest first: `{ snapshots, truncated }`, truncated when there are more than `limit`.
+  // The snapshots set off in [from, to), the latest first: `{ snapshots, truncated }`, truncated when there are more than `limit`.
   list({ from, to = this.now() + 1, limit = 20 }) {
+    if (!this.db && !existsSync(this.#file)) return { snapshots: [], truncated: false };
     const rows = this.#open().prepare('SELECT at, data FROM snapshots WHERE at >= ? AND at < ? ORDER BY at DESC LIMIT ?').all(Math.max(from, this.now() - KEEP_MS), to, limit + 1);
     return { snapshots: rows.slice(0, limit).map(({ at, data }) => ({ at, ...JSON.parse(data) })), truncated: rows.length > limit };
   }

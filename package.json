@@ -19,7 +19,7 @@
       {
         "name": "machine-stats/hotspots@1",
         "title": "高占用进程",
-        "description": "本机 CPU 使用率到 85% 时记下的进程快照：当时占用最多的 5 个，和累计 CPU 时间最长的 5 个。每分钟至多一份，保留 7 天、至多 2000 份；要装了观测存储（metrics）才有采样，也才有快照。",
+        "description": "本机采样发现 CPU 使用率到 85% 后记下的进程快照：触发后另量约 1 秒，记这一秒里占用最多的 5 个进程，和累计 CPU 时间最长的 5 个。每分钟至多一份，保留 7 天、至多 2000 份；要装了观测存储（metrics）才有采样，也才有快照。",
         "spec": {
           "type": "object",
           "properties": {
@@ -48,7 +48,7 @@
         "operations": {
           "list": {
             "safe": true,
-            "description": "查一段时间里 CPU 高时是哪些程序在占：返回 UTC 半开区间 [from, to) 里的快照，新的在前。没有快照表示那段时间 CPU 没到 85%，或没有在采样，不等于没有进程在跑。byCpu 按当时的占用排，byCpuTime 按累计 CPU 时间排（用来找单次占用不高、但一直空转的进程）。",
+            "description": "查一段时间里 CPU 高时是哪些程序在占：返回触发时刻在 UTC 半开区间 [from, to) 里的快照，新的在前。进程排名和 usage 都是触发之后 from 到 to 那约 1 秒里量的，不是触发它的那段采样：usage 明显低于 triggerUsage 时，肇因可能已经结束，不在榜上。空数组只表示没有可返回的快照，不能据此断定 CPU 不高：没到 85%、没在采样、离上一份不到一分钟、采集失败、已过期或超量清掉，都会是空的，CPU 是否高要看 metrics 的 CPU 使用率。byCpu 按这一秒的占用排，byCpuTime 按累计 CPU 时间排（用来找单次占用不高、但一直空转的进程）。",
             "input": {
               "type": "object",
               "properties": {
@@ -85,11 +85,26 @@
                     "properties": {
                       "at": {
                         "type": "integer",
-                        "description": "快照时刻，epoch 毫秒。"
+                        "description": "触发时刻，epoch 毫秒。"
+                      },
+                      "triggerUsage": {
+                        "type": "number",
+                        "description": "触发它的那次采样的整机 CPU 使用率，%；是 at 之前一个采样周期的平均。"
+                      },
+                      "from": {
+                        "type": "integer",
+                        "description": "测量进程的起点，epoch 毫秒，在 at 之后。"
+                      },
+                      "to": {
+                        "type": "integer",
+                        "description": "测量进程的终点，epoch 毫秒。"
                       },
                       "usage": {
-                        "type": "number",
-                        "description": "触发它的整机 CPU 使用率，%。"
+                        "type": [
+                          "number",
+                          "null"
+                        ],
+                        "description": "from 到 to 之间的整机 CPU 使用率，%，与进程占用是同一段时间；读不到为 null。"
                       },
                       "byCpu": {
                         "type": "array",
@@ -106,7 +121,7 @@
                             },
                             "cpu": {
                               "type": "number",
-                              "description": "当时的 CPU 占用，单核为 100，可以超过 100。"
+                              "description": "from 到 to 之间的 CPU 占用，单核为 100，可以超过 100。"
                             },
                             "cpuSeconds": {
                               "type": "number",
@@ -129,7 +144,7 @@
                           ],
                           "additionalProperties": false
                         },
-                        "description": "当时占用最多的。"
+                        "description": "from 到 to 之间占用最多的，这期间已结束的不在内。"
                       },
                       "byCpuTime": {
                         "type": "array",
@@ -146,7 +161,7 @@
                             },
                             "cpu": {
                               "type": "number",
-                              "description": "当时的 CPU 占用，单核为 100，可以超过 100。"
+                              "description": "from 到 to 之间的 CPU 占用，单核为 100，可以超过 100。"
                             },
                             "cpuSeconds": {
                               "type": "number",
@@ -174,6 +189,9 @@
                     },
                     "required": [
                       "at",
+                      "triggerUsage",
+                      "from",
+                      "to",
                       "usage",
                       "byCpu",
                       "byCpuTime"

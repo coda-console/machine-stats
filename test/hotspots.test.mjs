@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { newAjv } from '@coda-console/protocol/validate';
 import { GAP_MS, Hotspots, KEEP_MS } from '../scripts/hotspots.mjs';
-import { between, counts, countStates, hottest, linuxCounts, named, parsePs, parseStat, rank } from '../scripts/processes.mjs';
+import { between, counts, countStates, hottest, linuxCounts, measure, named, parsePs, parseStat, rank } from '../scripts/processes.mjs';
 import { activate, deactivate } from '../main.mjs';
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -17,7 +19,7 @@ const T = 1_800_000_000_000;
 
 function store(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hotspots-')), clock = { at: T }, reads = [];
-  const make = (more = {}) => new Hotspots({ dir, now: () => clock.at, read: async () => { reads.push(clock.at); return { byCpu: [proc()], byCpuTime: [proc()] }; }, ...options, ...more });
+  const make = (more = {}) => new Hotspots({ dir, now: () => clock.at, read: async () => { reads.push(clock.at); return { from: clock.at + 5, to: clock.at + 1005, usage: 88, byCpu: [proc()], byCpuTime: [proc()] }; }, ...options, ...more });
   const hotspots = make();
   t.after(() => { hotspots.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, clock, reads, make, hotspots };
@@ -26,23 +28,23 @@ function store(t, options = {}) {
 test('macOS: the counts and the processes are read from ps, names with spaces and days of CPU time included', () => {
   assert.deepEqual(countStates('Ss\nR\nRN\nZ\n\n'), { total: 4, runnable: 2 });
   assert.throws(() => countStates('\n'), /读不到/);
-  assert.deepEqual(parsePs('94354 104.2 613:42.36 Sun Dec 20 20:24:54 2026     fseventsd       \n  12   0.5   0:01.50 Tue Dec  1 01:53:58 2026     Google Chrome He\nnoise\n'), [
-    { pid: 94354, name: 'fseventsd', cpu: 104.2, cpuSeconds: 36822.36, startedAt: Date.parse('Dec 20 2026 20:24:54') },
-    { pid: 12, name: 'Google Chrome He', cpu: 0.5, cpuSeconds: 1.5, startedAt: Date.parse('Dec 1 2026 01:53:58') }]);
-  assert.equal(parsePs('1 0.0 2-03:04:05 Tue Dec  1 01:53:58 2026 x')[0].cpuSeconds, 2 * 86400 + 3 * 3600 + 4 * 60 + 5);
+  assert.deepEqual(parsePs('94354 613:42.36 Sun Dec 20 20:24:54 2026     fseventsd       \n  12   0:01.50 Tue Dec  1 01:53:58 2026     Google Chrome He\nnoise\n'), [
+    { pid: 94354, start: 'Sun Dec 20 20:24:54 2026', name: 'fseventsd', cpuSeconds: 36822.36, startedAt: Date.parse('Dec 20 2026 20:24:54') },
+    { pid: 12, start: 'Tue Dec  1 01:53:58 2026', name: 'Google Chrome He', cpuSeconds: 1.5, startedAt: Date.parse('Dec 1 2026 01:53:58') }]);
+  assert.equal(parsePs('1 2-03:04:05 Tue Dec  1 01:53:58 2026 x')[0].cpuSeconds, 2 * 86400 + 3 * 3600 + 4 * 60 + 5);
 });
 
 test('Linux: the counts come from /proc, and the use is what was added between two readings, by PID and start', () => {
   assert.deepEqual(linuxCounts(['1', '42', 'self', 'stat'], 'cpu 1 2\nprocs_running 5\n'), { total: 2, runnable: 5 });
   assert.deepEqual(linuxCounts(['1'], 'cpu 1 2\n'), { total: 1, runnable: null });
   const line = (pid, name, utime, stime, start) => `${pid} (${name}) R 1 1 1 0 -1 0 0 0 0 0 ${utime} ${stime} 0 0 20 0 1 0 ${start} 0 0`;
-  assert.deepEqual(parseStat(line(9, 'a) (b', 30, 12, 500)), { pid: 9, name: 'a) (b', ticks: 42, start: 500 });
-  assert.equal(parseStat('garbage'), null);
-  const before = [parseStat(line(1, 'steady', 1000, 0, 5)), parseStat(line(2, 'gone', 900, 0, 5))];
-  const after = [parseStat(line(1, 'steady', 1150, 50, 5)), parseStat(line(2, 'reused', 20, 0, 900))];
-  assert.deepEqual(between(before, after, 2, 1000), [
-    { pid: 1, name: 'steady', cpu: 100, cpuSeconds: 12, startedAt: 1_000_050 },
-    { pid: 2, name: 'reused', cpu: 10, cpuSeconds: 0.2, startedAt: 1_009_000 }]);
+  assert.deepEqual(parseStat(line(9, 'a) (b', 30, 12, 500), 1000), { pid: 9, start: 500, name: 'a) (b', cpuSeconds: 0.42, startedAt: 1_005_000 });
+  assert.equal(parseStat('garbage', 1000), null);
+  const read = (...args) => parseStat(line(...args), 1000);
+  const used = between([read(1, 'steady', 1000, 0, 5), read(2, 'gone', 900, 0, 5)], [read(1, 'steady', 1150, 50, 5), read(2, 'reused', 20, 0, 900)], 2);
+  assert.deepEqual(used.map(p => [p.name, p.cpu, p.cpuSeconds, p.startedAt]), [['steady', 100, 12, 1_000_050], ['reused', 10, 0.2, 1_009_000]]);
+  // The clock set between the readings moves the boot time, not who a process is.
+  assert.equal(between([read(1, 'steady', 1000, 0, 5)], [parseStat(line(1, 'steady', 1010, 0, 5), 1001)], 1)[0].cpu.toFixed(3), '10.000');
 });
 
 test('Linux: a Node.js process, which calls itself MainThread, is named by its program, without the path; others keep their name', async () => {
@@ -50,6 +52,16 @@ test('Linux: a Node.js process, which calls itself MainThread, is named by its p
   assert.equal((await named(proc({ name: 'MainThread', pid: 1 }), link)).name, 'node');
   assert.equal((await named(proc({ name: 'MainThread', pid: 3 }), link)).name, 'MainThread');
   assert.equal((await named(proc({ name: 'busy', pid: 1 }), link)).name, 'busy');
+});
+
+test('the machine and the processes are measured over one window: one busy before it does not count as busy in it', async () => {
+  const at = (pid, cpuSeconds) => ({ pid, start: 1, name: `p${pid}`, cpuSeconds, startedAt: 1 });
+  const readings = [[at(1, 5000), at(2, 10)], [at(1, 5000), at(2, 11)]], ticks = [{ idle: 0, total: 0 }, { idle: 75, total: 100 }];
+  let clock = 0;
+  const { processes, ...window } = await measure({ read: async () => readings.shift(), ticks: () => ticks.shift(), now: () => 100, clock: () => clock, wait: async ms => { clock += ms; } });
+  assert.deepEqual(window, { from: 100, to: 1100, usage: 25 });
+  assert.deepEqual(processes.map(p => [p.pid, p.cpu]), [[1, 0], [2, 100]]);
+  assert.deepEqual([rank(processes).byCpu.map(p => p.pid), rank(processes).byCpuTime.map(p => p.pid)], [[2], [1, 2]]);
 });
 
 test('the ranks are the first five of each, idle ones left out, names bounded and without control characters', () => {
@@ -87,22 +99,40 @@ test('the snapshots are found by time, the latest first, and answer the protocol
   for (let i = 0; i < 4; i++) { await hotspots.offer(90 + i); clock.at += GAP_MS; }
   const all = hotspots.list({ from: 0 });
   assert.ok(resultOf(all), JSON.stringify(resultOf.errors));
-  assert.deepEqual([all.snapshots.map(s => s.usage), all.truncated], [[93, 92, 91, 90], false]);
-  assert.deepEqual(all.snapshots[0].byCpu, [proc()]);
-  assert.deepEqual(hotspots.list({ from: T + GAP_MS, to: T + 3 * GAP_MS }).snapshots.map(s => s.usage), [92, 91]);
+  assert.deepEqual([all.snapshots.map(s => s.triggerUsage), all.truncated], [[93, 92, 91, 90], false]);
+  assert.deepEqual(all.snapshots[0], { at: T + 3 * GAP_MS, triggerUsage: 93, from: T + 3 * GAP_MS + 5, to: T + 3 * GAP_MS + 1005, usage: 88, byCpu: [proc()], byCpuTime: [proc()] });
+  assert.deepEqual(hotspots.list({ from: T + GAP_MS, to: T + 3 * GAP_MS }).snapshots.map(s => s.triggerUsage), [92, 91]);
   const cut = hotspots.list({ from: 0, limit: 2 });
-  assert.deepEqual([cut.snapshots.map(s => s.usage), cut.truncated], [[93, 92], true]);
+  assert.deepEqual([cut.snapshots.map(s => s.triggerUsage), cut.truncated], [[93, 92], true]);
 });
 
 test('kept no longer than seven days and no more than the limit, whichever is first', async t => {
   const { clock, hotspots } = store(t, { keep: 3 });
   for (let i = 0; i < 5; i++) { await hotspots.offer(90 + i); clock.at += GAP_MS; }
-  assert.deepEqual(hotspots.list({ from: 0 }).snapshots.map(s => s.usage), [94, 93, 92]);
+  assert.deepEqual(hotspots.list({ from: 0 }).snapshots.map(s => s.triggerUsage), [94, 93, 92]);
   clock.at = T + 3 * GAP_MS + KEEP_MS;
-  assert.deepEqual(hotspots.list({ from: 0 }).snapshots.map(s => s.usage), [94, 93]);
+  assert.deepEqual(hotspots.list({ from: 0 }).snapshots.map(s => s.triggerUsage), [94, 93]);
   // Quiet samples delete what is too old as well.
   await hotspots.offer(10);
   assert.equal(hotspots.db.prepare('SELECT count(*) AS n FROM snapshots').get().n, 2);
+});
+
+test('what an earlier run left is deleted when too old, though the machine is only quiet since; no file is made for that', async t => {
+  const { dir, clock, make, hotspots } = store(t);
+  await hotspots.offer(90);
+  hotspots.close();
+  const rows = () => { const db = new DatabaseSync(join(dir, 'hotspots.sqlite')); try { return db.prepare('SELECT count(*) AS n FROM snapshots').get().n; } finally { db.close(); } };
+  const next = make();
+  t.after(() => next.close());
+  await next.offer(10);
+  assert.equal(rows(), 1);
+  clock.at += KEEP_MS + 1;
+  await next.offer(10);
+  assert.equal(rows(), 0);
+  const quiet = store(t);
+  await quiet.hotspots.offer(10);
+  assert.deepEqual(quiet.hotspots.list({ from: 0 }), { snapshots: [], truncated: false });
+  assert.equal(existsSync(join(quiet.dir, 'hotspots.sqlite')), false);
 });
 
 test('a failed read is logged, keeps nothing and is not tried again within the minute; a close while reading writes nothing', async t => {
@@ -139,21 +169,27 @@ test('the module offers each sample without waiting for the snapshot, and answer
   assert.equal(offered.at(-1), 'closed');
 });
 
-test('on this machine: the counts are read, and a program that keeps a core busy is among the busiest, by its name only', { skip: !['darwin', 'linux'].includes(platform()) }, async t => {
+test('on this machine: the counts are read, and a program that keeps a core busy is measured, by its name only', { skip: !['darwin', 'linux'].includes(platform()) }, async t => {
   const { total, runnable } = await counts();
   assert.ok(total > 1 && Number.isInteger(runnable) && runnable >= 0, `${total} ${runnable}`);
-  const child = spawn(process.execPath, ['-e', 'for (;;);', 'secret-argument'], { stdio: 'ignore' });
+  const child = spawn(process.execPath, ['-e', 'console.log(1); for (;;);', 'secret-argument'], { stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => child.kill('SIGKILL'));
-  // Other work of the machine can use more: the busy one is looked for by its time, which only grows, among what is read.
-  let found;
-  for (let i = 0; i < 20 && !found; i++) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    const { byCpu, byCpuTime } = await hottest();
-    assert.ok(byCpu.length && byCpuTime.length);
-    assert.doesNotMatch(JSON.stringify([byCpu, byCpuTime]), /secret-argument|\//);
-    found = byCpu.find(p => p.pid === child.pid);
-  }
-  assert.ok(found, '跑满一个核的进程没有出现在占用最多的里');
-  assert.equal(found.name, basename(process.execPath));
-  assert.ok(found.cpu > 20 && Math.abs(found.startedAt - Date.now()) < 60_000, JSON.stringify(found));
+  await once(child.stdout, 'data');
+  // Looked for among all of them, not the first five: what else the machine is busy with is not this test's.
+  const { from, to, usage, processes } = await measure(), found = processes.find(p => p.pid === child.pid);
+  assert.ok(to > from && usage > 0 && usage <= 100, `${from} ${to} ${usage}`);
+  assert.ok(found?.cpu > 0, JSON.stringify(found));
+  const [shown] = rank([found]).byCpu, { name } = platform() === 'linux' ? await named(shown) : shown;
+  assert.equal(name, basename(process.execPath));
+  assert.doesNotMatch(JSON.stringify({ ...shown, name }), /secret-argument|\//);
+  assert.ok(Math.abs(shown.startedAt - Date.now()) < 60_000, JSON.stringify(shown));
+});
+
+test('on this machine: a snapshot answers the protocol', { skip: !['darwin', 'linux'].includes(platform()) }, async t => {
+  const { hotspots } = store(t, { read: hottest });
+  await hotspots.offer(99);
+  const found = hotspots.list({ from: 0 });
+  assert.equal(found.snapshots.length, 1);
+  assert.ok(resultOf(found), JSON.stringify(resultOf.errors));
+  assert.ok(found.snapshots[0].byCpuTime.length > 0);
 });
