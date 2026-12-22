@@ -14,13 +14,14 @@ export class Hotspots {
     this.running = null; this.prunedAt = null;
   }
   get #file() { return join(this.dir, 'hotspots.sqlite'); }
+  // `at` is the time of the sample a snapshot belongs to, which it is found by; `taken` is when it was taken, which they are spaced by.
   // Made by the first snapshot: a machine never busy has no file.
   #open() {
     if (this.db) return this.db;
     mkdirSync(this.dir, { recursive: true });
     const db = new DatabaseSync(this.#file);
     try {
-      db.exec('PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS snapshots (at INTEGER PRIMARY KEY, data TEXT NOT NULL)');
+      db.exec('PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS snapshots (at INTEGER PRIMARY KEY, taken INTEGER NOT NULL, data TEXT NOT NULL)');
     } catch (error) { db.close(); throw error; }
     return this.db = db;
   }
@@ -45,13 +46,14 @@ export class Hotspots {
     this.#tidy();
     if (!(usage >= THRESHOLD)) return;
     // Tried once a minute whether it works or not; the last one kept counts over a restart too. A clock set back does not hold it.
-    this.last ??= this.#open().prepare('SELECT max(at) AS at FROM snapshots').get().at;
-    if (this.last !== null && at >= this.last && at - this.last < GAP_MS) return;
-    this.last = at;
+    this.last ??= this.#open().prepare('SELECT max(taken) AS taken FROM snapshots').get().taken;
+    const taken = this.now();
+    if (this.last !== null && taken >= this.last && taken - this.last < GAP_MS) return;
+    this.last = taken;
     const found = await this.read();
     if (this.closed) return;
     const db = this.#open();
-    db.prepare('INSERT OR REPLACE INTO snapshots (at, data) VALUES (?, ?)').run(at, JSON.stringify({ triggerUsage: Number(usage.toFixed(1)), ...found }));
+    db.prepare('INSERT OR REPLACE INTO snapshots (at, taken, data) VALUES (?, ?, ?)').run(at, taken, JSON.stringify({ triggerUsage: Number(usage.toFixed(1)), ...found }));
     this.#prune(db);
   }
   // The snapshots whose sample is of [from, to), the latest first: `{ snapshots, truncated }`, truncated when there are more than `limit`.

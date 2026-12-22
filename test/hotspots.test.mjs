@@ -124,14 +124,30 @@ test('the snapshots are found by time, the latest first, and answer the protocol
   assert.deepEqual([cut.snapshots.map(s => s.triggerUsage), cut.truncated], [[93, 92], true]);
 });
 
-test('a snapshot is of its sample: found by that time though the probes ended later, and spaced by it', async t => {
-  const { clock, reads, hotspots } = store(t);
+test('a snapshot is of its sample: found by that time though the probes ended later', async t => {
+  const { clock, hotspots } = store(t);
   clock.at = T + 5_000;
   await hotspots.offer(95, T);
   assert.deepEqual(hotspots.list({ from: T, to: T + 2_000 }).snapshots.map(s => [s.at, s.from]), [[T, T + 5_005]]);
   assert.deepEqual(hotspots.list({ from: T + 1, to: T + 10_000 }).snapshots, []);
+});
+
+test('snapshots are a minute apart as they are taken, whatever the times of their samples, over a restart too', async t => {
+  const { clock, reads, make, hotspots } = store(t);
+  // The first sample's probes took five seconds, the next one's none: the samples are a minute apart, the snapshots would be 55 s.
+  clock.at = T + 5_000;
+  await hotspots.offer(95, T);
+  clock.at = T + GAP_MS;
   await hotspots.offer(95, T + GAP_MS);
-  assert.equal(reads.length, 2);
+  assert.deepEqual(reads, [T + 5_000]);
+  hotspots.close();
+  const next = make();
+  t.after(() => next.close());
+  await next.offer(95, T + GAP_MS);
+  assert.deepEqual(reads, [T + 5_000]);
+  clock.at = T + 5_000 + GAP_MS;
+  await next.offer(95, clock.at);
+  assert.deepEqual(reads, [T + 5_000, T + 5_000 + GAP_MS]);
 });
 
 test('kept no longer than seven days and no more than the limit, whichever is first', async t => {
